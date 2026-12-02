@@ -74,4 +74,26 @@ c.ok("예금: 고객 신용·CVA 자본과 E/L 없음", not any(k.startswith(("K
 c.ok("예금: 받은 원금은 조달 이익 (FVA < 0)", rd.costs["FVA (조달)"] < 0)
 be = breakeven(build_deal(dep, corp, dealer, hedge=cl.deposit_hedge(dep), fee=10.0), m, p, base=rd)
 c.ok("예금 손익분기가 수렴", be.converged)
+
+# SIMM vega·곡률 (v2.8+2512 원문: VRW 0.20, HVR 0.74, SF = 0.5 min(1, 14/D))
+from linefee.regcap import curvature_sf, simm_curvature_margin, simm_vega_margin
+c.ok("곡률 척도 함수: 2주 50%, 1년 1.9%", abs(curvature_sf(np.array([14 / 365]))[0] - 0.5) < 1e-12
+     and abs(curvature_sf(np.array([1.0]))[0] - 0.5 * 14 / 365) < 1e-12)
+one = np.zeros(12); one[4] = 100.0
+c.ok("vega 마진 한 vertex = 0.20 x 노출", abs(simm_vega_margin(one, "2.8+2512") - 20.0) < 1e-9)
+z = 2.5758293035489004
+c.ok("곡률 마진 한 vertex 양수: (1 + lambda) x CVR / HVR^2", abs(simm_curvature_margin(one, "2.8+2512") - 100 * z**2 / 0.74**2) < 1e-6)
+c.ok("곡률 마진 한 vertex 음수: 0", simm_curvature_margin(-one, "2.8+2512") == 0.0)
+c.ok("2.9 원문 미확인이면 vega 미반영", simm_vega_margin(one, "2.9+2606") is None)
+hz = swap(0.04, 10.0, 1.0, "zero").mirrored()
+tz = np.linspace(0, m.end_time(hz), 41)
+calls, vr = cl.vega_profile(hz, m, p, tz)
+sol0 = cl.solve(hz.mirrored(), hz, m, p, tz)
+_orig = cl.swaption_vol
+cl.swaption_vol = lambda *a, **k: _orig(*a, **k) * 1.01
+sol1 = cl.solve(hz.mirrored(), hz, m, p, tz)
+cl.swaption_vol = _orig
+par_v = (np.interp(0, sol1.xs, sol1.option["hedge"][0]) - np.interp(0, sol0.xs, sol0.option["hedge"][0])) / 0.01
+c.ok(f"콜일별 vega 합 {vr[0].sum() / 1e6:.2f}mn ~ 전체 변동성 1% vega {par_v / 1e6:.2f}mn (10% 이내)",
+     abs(vr[0].sum() / par_v - 1) < 0.10)
 c.finish()

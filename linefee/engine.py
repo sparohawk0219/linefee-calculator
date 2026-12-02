@@ -292,6 +292,28 @@ def receivable_df(leg: Leg, trade: Trade, m: MarketData, times: np.ndarray) -> n
     return d * m.spot[leg.ccy] / m.fwd_fx(leg.ccy, times)
 
 
+def accreted_factor(trade: Trade, m: MarketData, times: np.ndarray, average: bool) -> np.ndarray:
+    """제로 다리의 누적 원금 / 원금. 지급일 사이는 선형. average=True면 [t, 만기] 평균 (SA-CCR: 원금이 변하는 거래는
+    잔존 기간 평균 명목), False면 t 시점 값 (CEM 비교용). 제로 다리가 없으면 1."""
+    times = np.asarray(times, dtype=float)
+    zl = next((l for l in trade.legs if l.kind == "zero"), None)
+    if zl is None:
+        return np.ones_like(times)
+    sc = m.schedule(trade, zl)
+    knots = np.concatenate([[sc.start[0]], sc.pay])
+    f = np.concatenate([[1.0], np.cumprod(1 + zl.rate * np.asarray(sc.accr, dtype=float))])
+    if not average:
+        return np.interp(times, knots, f)
+    cum = np.concatenate([[0.0], np.cumsum(np.diff(knots) * (f[:-1] + f[1:]) / 2)])
+    end = knots[-1]
+    tt = np.clip(times, knots[0], end)
+    j = np.clip(np.searchsorted(knots, tt, side="right") - 1, 0, len(knots) - 2)   # tt가 속한 구간
+    ft = np.interp(tt, knots, f)
+    rest = (knots[j + 1] - tt) * (ft + f[j + 1]) / 2 + (cum[-1] - cum[j + 1])   # f가 구간 안에서 선형이라 정확
+    span = end - tt
+    return np.where(span > 1e-9, rest / np.maximum(span, 1e-12), f[-1])
+
+
 def leg_annuity_krw(leg: Leg, trade: Trade, m: MarketData) -> float:
     """다리 금리 1(=100%)당 현재가치, 원화. 수수료 bp 환산에 쓴다."""
     sc = m.schedule(trade, leg)

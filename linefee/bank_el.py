@@ -76,7 +76,7 @@ class PartyEL:
 
 
 def party_el(name: str, cp, trade, ee_times: np.ndarray, ee: np.ndarray, end: float, as_of: str,
-             spot: dict, disc_curve, alive: np.ndarray | None = None) -> PartyEL:
+             spot: dict, disc_curve, alive: np.ndarray | None = None, notional_factor=None) -> PartyEL:
     """상대방 한 곳의 월별 부과액. ee: 시뮬레이션 격자의 E[max(V, 0)] (원).
     alive: 콜러블의 시점별 콜 전 비율 (가산율 부분에 곱한다). 예금형 고객 거래는 파생이 아니라 부과액 0."""
     t, days = month_grid(as_of, end)
@@ -85,6 +85,8 @@ def party_el(name: str, cp, trade, ee_times: np.ndarray, ee: np.ndarray, end: fl
     if n == 0.0:
         rc = np.zeros_like(t)
     addon = np.array([n * addon_rate(trade.product, end - x) for x in t])
+    if notional_factor is not None:   # 제로 다리: 그 시점 누적 원금
+        addon = addon * notional_factor(t)
     if alive is not None:
         addon = addon * np.interp(t, ee_times, alive)
     pd = max(cp.pd, PD_FLOOR)
@@ -120,6 +122,10 @@ def bank_el(deal, m, r) -> BankEL:
     """거래 조합(고객 거래 + 헤지)의 은행 관리회계 E/L. r: pricing.run 결과 (상대방별 기대 익스포저 r.ee)."""
     out = []
     for name, cp, tr in (("고객", deal.client, deal.client_trade), ("딜러", deal.dealer, deal.hedge_trade)):
+        nf = None
+        if any(l.kind == "zero" for l in tr.legs):
+            from .engine import accreted_factor
+            nf = (lambda t, tr=tr: accreted_factor(tr, m, t, average=False))
         out.append(party_el(name, cp, tr, r.times, r.ee[name], m.end_time(tr), m.as_of, m.spot, m.disc["KRW"],
-                            getattr(r, "alive", None)))
+                            getattr(r, "alive", None), nf))
     return BankEL(out)

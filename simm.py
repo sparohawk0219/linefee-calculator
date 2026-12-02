@@ -55,12 +55,14 @@ PARAMS = {
         rw_low=[15, 18, 12, 11, 15, 21, 23, 25, 29, 27, 26, 28],          # JPY
         rw_basis=21, rho_basis=-0.01, tenor_corr=np.array(_CORR_28), gamma=0.35,
         rw_fx=7.4, rho_fx=0.50, psi_ir_fx=0.15,
+        rw_vega=0.20, hvr_ir=0.74,   # IR vega 위험가중치(35절), IR 역사 변동성 비율(34절: 곡률 마진 x HVR^-2). 원문 확인 2026-12-02
     ),
     "2.9+2606": dict(
         rw_regular=[100, 93, 83, 68, 60, 57, 54, 51, 49, 51, 54, 63],
         rw_low=[21, 22, 12, 11, 15, 21, 23, 25, 26, 24, 26, 28],
         rw_basis=21, rho_basis=-0.09, tenor_corr=np.array(_CORR_29), gamma=0.30,
         rw_fx=7.2, rho_fx=0.50, psi_ir_fx=0.16,
+        rw_vega=None, hvr_ir=None,   # 2.9 원문 미확인: 콜러블 IM에 vega·곡률을 넣지 않는다
     ),
 }
 

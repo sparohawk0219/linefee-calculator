@@ -29,9 +29,11 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
-from .engine import (leg_annuity_krw, leg_value_today, receivable_df, remaining_value_ratio, simulate,
+from .engine import (accreted_factor, leg_annuity_krw, leg_value_today, receivable_df, remaining_value_ratio, simulate,
                      trade_forward_value, trade_value_paths, trade_value_today)
 from .market import MarketData
+from simm import PARAMS as SIMM_PARAMS
+
 from . import callable as cl
 from .regcap import capital_paths, ccp_im_profile, im_profile, sa_ccr_ead
 from .trade import BankParams, Counterparty, Deal, Trade, collateralised, untradable
@@ -332,8 +334,11 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
             ccy = tr.legs[0].ccy
             im_post = ccp_im_profile(tr, times, m, s.rate_vol[ccy], p.ccp_im_mpor_days, p.ccp_im_conf)
             im_recv = np.zeros_like(times)
-        elif cp.csa.vm and cp.csa.im:   # 양방향 SIMM, 같은 금액
-            im_post = im_recv = im_profile(tr, times, m, p.simm_version)
+        elif cp.csa.vm and cp.csa.im:   # 양방향 SIMM, 같은 금액. 콜러블 헤지는 IR vega 포함 (위험가중치가 있을 때)
+            vega = None
+            if callable_deal and name == "딜러" and SIMM_PARAMS[p.simm_version].get("rw_vega") is not None:
+                vega = cl.vega_profile(tr, m, p, times)
+            im_post = im_recv = im_profile(tr, times, m, p.simm_version, vega)
         else:
             im_post = im_recv = np.zeros_like(times)
         if name == "딜러":
@@ -342,7 +347,8 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
             unc += v
             unc_fwd += v.mean(axis=0)
             continue
-        ead = sa_ccr_ead(v, tr, times, s.fx, cp.csa, im_recv, end)
+        nf = accreted_factor(tr, m, times, average=True) if any(l.kind == "zero" for l in tr.legs) else None
+        ead = sa_ccr_ead(v, tr, times, s.fx, cp.csa, im_recv, end, nf)
         if alive_paths is not None:
             ead = ead * alive_paths
         cap = capital_paths(ead, cp, times, p, end)

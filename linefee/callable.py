@@ -156,39 +156,43 @@ def _payer_parts(trade: Trade, m: MarketData, t: float, xs, zeta_t, kappa):
     return fl, ann
 
 
-def calibrate(trade: Trade, m: MarketData, kappa: float, times: np.ndarray) -> Lgm:
-    """콜일마다 co-terminal ATM 스왑션(만기 = 콜일, 기간 = 거래 만기 - 콜일)에 sigma를 차례로 맞춘다."""
+def _fit_sigma(trade: Trade, m: MarketData, kappa: float, times: np.ndarray, sig_before: list, k: int,
+               vol_factor: float = 1.0) -> float:
+    """k번째 콜일의 co-terminal ATM 스왑션(시장 변동성 x vol_factor)에 맞는 구간 sigma (앞 구간 sigma는 고정)."""
     ccy = call_leg(trade).ccy
     disc = m.disc_for(call_leg(trade))
     end = m.end_time(trade)
+    tk = float(times[k])
+    fl0, an0 = _payer_parts(trade, m, tk, np.zeros(1), 0.0, kappa)
+    f0 = float(fl0[0] / an0[0])                     # 선도 스왑금리
+    a0 = float(an0[0] * disc.df(tk))                # 오늘 가치 연금
+    vol = swaption_vol(m, ccy, tk, end - tk) * vol_factor
+    target = a0 * vol * np.sqrt(tk) / np.sqrt(2 * np.pi)
+    y, w = _GH_Y, _GH_W
+
+    def price(s):
+        lg = Lgm(kappa, np.append([0.0], times[: k + 1]), np.append(sig_before, s))
+        z = float(lg.zeta(tk)[0])
+        xq = np.sqrt(2 * z) * y
+        fl, an = _payer_parts(trade, m, tk, xq, z, kappa)
+        payoff = np.maximum(fl - f0 * an, 0.0)
+        ht = float(_h(tk, kappa))
+        numer = np.exp(ht * xq + 0.5 * ht**2 * z) / disc.df(tk)
+        return float(np.sum(w * payoff / numer) / np.sqrt(np.pi)) - target
+
+    lo, hi = 1e-6, 0.05
+    if price(lo) > 0:
+        return lo
+    if price(hi) < 0:
+        return hi
+    return _root(price, lo, hi)
+
+
+def calibrate(trade: Trade, m: MarketData, kappa: float, times: np.ndarray) -> Lgm:
+    """콜일마다 co-terminal ATM 스왑션(만기 = 콜일, 기간 = 거래 만기 - 콜일)에 sigma를 차례로 맞춘다."""
     sig = []
-    for k, tk in enumerate(times):
-        fl0, an0 = _payer_parts(trade, m, tk, np.zeros(1), 0.0, kappa)
-        # 오늘 가치로: 시점 tk의 선도 가치 x DF(tk)
-        f0 = float(fl0[0] / an0[0])
-        a0 = float(an0[0] * disc.df(tk))
-        vol = swaption_vol(m, ccy, tk, end - tk)
-        target = a0 * vol * np.sqrt(tk) / np.sqrt(2 * np.pi)
-        y, w = _GH_Y, _GH_W
-
-        def price(s):
-            lg = Lgm(kappa, np.append([0.0], times[: k + 1]), np.append(sig, s))
-            z = float(lg.zeta(tk)[0])
-            xq = np.sqrt(2 * z) * y
-            fl, an = _payer_parts(trade, m, tk, xq, z, kappa)
-            payoff = np.maximum(fl - f0 * an, 0.0)
-            ht = float(_h(tk, kappa))
-            numer = np.exp(ht * xq + 0.5 * ht**2 * z) / disc.df(tk)
-            return float(np.sum(w * payoff / numer) / np.sqrt(np.pi)) - target
-
-        lo, hi = 1e-6, 0.05
-        if price(lo) > 0:
-            s = lo
-        elif price(hi) < 0:
-            s = hi
-        else:
-            s = _root(price, lo, hi)
-        sig.append(s)
+    for k in range(len(times)):
+        sig.append(_fit_sigma(trade, m, kappa, times, sig, k))
     return Lgm(kappa, np.append([0.0], times), np.array(sig))
 
 
@@ -405,3 +409,40 @@ def deal_paths(client: Trade, hedge: Trade, m: MarketData, s, p: BankParams) -> 
     vc = trade_value_today(client, m) + _at0(sol, "client") * m.spot[ccy] + deposit_cash(client, m)
     vh = trade_value_today(hedge, m) + _at0(sol, "hedge") * m.spot[ccy]
     return PathResult(out, alive_all, vc, vh, call_prob, sol)
+
+
+# ---------------------------------------------------------------------------
+# SIMM vega (헤지 IM용)
+# ---------------------------------------------------------------------------
+VEGA_BUMP = 0.01     # 변동성 상대 1% (SIMM vega 위험 노출 = sigma x dV/dsigma ~ (V(sigma(1+h)) - V) / h)
+_VEGA_CACHE: dict = {}
+
+
+def vega_profile(hedge: Trade, m: MarketData, p: BankParams, times: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(콜일, 시점 x 콜일 vega 위험 노출). 은행 기준 헤지 가치, 통화 단위, 선도 경로(x = 0)에서 콜 전 조건부.
+
+    콜일 k의 co-terminal 스왑션 변동성만 상대 1% 올리고(k 이후 구간 sigma를 다시 맞춰 다른 스왑션 가격은 그대로) 딜러 행사를 다시 풀어
+    시점별 가치 변화 / 1%를 구한다. SIMM IR vega는 만기(= 콜일 - t) vertex로 나눈다 (regcap.simm_im).
+    같은 헤지·시장·격자면 다시 계산하지 않는다 (손익분기 반복에서 헤지는 그대로).
+    """
+    key = repr((hedge, m.source, m.as_of, p.rate_mean_reversion, tuple(np.round(times, 10))))
+    if key in _VEGA_CACHE:
+        return _VEGA_CACHE[key]
+    sol = solve(hedge.mirrored(), hedge, m, p, times)
+    calls, idx = sol.calls, sol.call_idx
+    gi = {round(float(t), 10): i for i, t in enumerate(sol.grid)}
+    rows = [gi.get(round(float(t), 10)) for t in times]
+    base = np.array([np.interp(0.0, sol.xs, sol.option["hedge"][g]) if g is not None else 0.0 for g in rows])
+    vr = np.zeros((len(times), len(calls)))
+    for k in range(len(calls)):
+        sig = list(sol.lgm.sigma[:k])          # 앞 구간 그대로, k는 bump한 변동성에, 뒤 구간은 원래 시장 변동성에 다시 맞춘다
+        for j in range(k, len(calls)):
+            sig.append(_fit_sigma(hedge, m, sol.lgm.kappa, calls, sig, j, 1 + VEGA_BUMP if j == k else 1.0))
+        lg = Lgm(sol.lgm.kappa, sol.lgm.knots, np.array(sig))
+        oh, _, _ = _induct(hedge, m, lg, sol.xs, sol.grid, calls, idx, decide=True)
+        bumped = np.array([np.interp(0.0, sol.xs, oh[g]) if g is not None else 0.0 for g in rows])
+        vr[:, k] = np.where(times < calls[k] - 1e-9, (bumped - base) / VEGA_BUMP, 0.0)
+    _VEGA_CACHE.clear()
+    _VEGA_CACHE[key] = (calls, vr)
+    return calls, vr
+

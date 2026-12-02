@@ -36,24 +36,27 @@ def fx_adjusted_notional(trade: Trade, fx_paths: dict) -> np.ndarray:
     return np.max([l.notional * fx_paths[l.ccy] for l in foreign], axis=0)
 
 
-def addon_before_mf(trade: Trade, times: np.ndarray, fx_paths: dict, end: float) -> np.ndarray:
+def addon_before_mf(trade: Trade, times: np.ndarray, fx_paths: dict, end: float,
+                    notional_factor: np.ndarray | None = None) -> np.ndarray:
     """(경로 x 시점) 만기계수 적용 전 add-on, 원화.
 
     통화스왑·FX 선도: 환율 자산군, 4% x 조정명목
     IRS·OIS: 금리 자산군, 0.5% x 명목(원화) x 감독 듀레이션 SD = (1 - e^{-0.05 E}) / 0.05,
              E = 잔존만기 (하한 10영업일, 267.자.(1). 만기 시점 노드는 0), 감독 델타 |1|. 거래 1건이라 헤징셋·만기 버킷 간 상계 없음
     end: 마지막 지급 시점 (MarketData.end_time)
+    notional_factor: 시점별 명목 배수 (제로 다리: 잔존 기간 평균 누적 원금 / 원금, engine.accreted_factor). 없으면 1
     """
     if trade.product == "IRS":
         leg = trade.legs[0]
         remaining = np.maximum(end - times, 0.0)
         sd = (1 - np.exp(-0.05 * floor_remaining(remaining))) / 0.05
-        return IR_SF * leg.notional * fx_paths[leg.ccy] * sd[None, :]
+        nf = np.ones_like(times) if notional_factor is None else notional_factor
+        return IR_SF * leg.notional * fx_paths[leg.ccy] * (sd * nf)[None, :]
     return FX_SF * fx_adjusted_notional(trade, fx_paths)
 
 
 def sa_ccr_ead(value: np.ndarray, trade: Trade, times: np.ndarray, fx_paths: dict,
-               csa: CSA, im_received: np.ndarray, end: float) -> np.ndarray:
+               csa: CSA, im_received: np.ndarray, end: float, notional_factor: np.ndarray | None = None) -> np.ndarray:
     """(경로 x 시점) EAD (원화). 경로별 RC·승수로 계산한다 (기대 EAD는 경로 평균).
 
     마지막 지급 시점 t = end에서는 결제 직전 가치를 쓴다: 무담보는 RC만 남고(MF = 0) CVA는 M = 0으로 0.
@@ -66,7 +69,7 @@ def sa_ccr_ead(value: np.ndarray, trade: Trade, times: np.ndarray, fx_paths: dic
     """
     remaining = np.maximum(end - times, 0.0)
     alive = times <= end + 1e-9    # 마지막 지급 시점까지 (그 시점 가치 = 결제 직전, MF·잔존만기 0)
-    base = addon_before_mf(trade, times, fx_paths, end)
+    base = addon_before_mf(trade, times, fx_paths, end, notional_factor)
     if csa.vm:
         # 마지막 지급 시점에는 남은 위험이 없다(담보 = 결제 직전 가치, MPOR 동안 남는 거래 없음) → add-on 0
         mf = np.where(remaining > 1e-9, 1.5 * np.sqrt(csa.reg_mpor_days / 250), 0.0)
@@ -179,8 +182,61 @@ def _flows_for_simm(leg, trade: Trade, t: float, m: MarketData) -> tuple[np.ndar
     return tau, amt
 
 
-def simm_im(trade: Trade, t: float, m: MarketData, version: str) -> float:
-    """t 시점 SIMM IM (원화). 오늘 커브의 선도와 선도환율로 남은 현금흐름을 평가한다."""
+def vega_by_vertex(expiries: np.ndarray, vr: np.ndarray) -> np.ndarray:
+    """만기별 vega 위험 노출을 SIMM vertex(VERTICES)에 선형으로 나눈다 (delta의 vertex_pv01과 같은 방식)."""
+    out = np.zeros(len(VERTICES))
+    for x, d in zip(expiries, vr):
+        j = int(np.searchsorted(VERTICES, x))
+        if j == 0:
+            out[0] += d
+        elif j >= len(VERTICES):
+            out[-1] += d
+        else:
+            w = (VERTICES[j] - x) / (VERTICES[j] - VERTICES[j - 1])
+            out[j - 1] += w * d
+            out[j] += (1 - w) * d
+    return out
+
+
+def simm_vega_margin(vr_vertex: np.ndarray, version: str) -> float | None:
+    """통화 하나의 IR vega 마진 (SIMM 10(d)~(f)): VR_k = VRW x vega 노출, K = sqrt(VR rho VR). 집중도 계수 1
+    (임계값 USD 3,800mm, 거래 1건은 훨씬 작다). 위험가중치가 PARAMS에 없으면 None (미반영)."""
+    prm = PARAMS[version]
+    if prm.get("rw_vega") is None:
+        return None
+    ws = prm["rw_vega"] * vr_vertex
+    return float(np.sqrt(max(ws @ prm["tenor_corr"] @ ws, 0.0)))
+
+
+Z995 = 2.5758293035489004   # Phi^-1(99.5%)
+
+
+def curvature_sf(expiry_years: np.ndarray) -> np.ndarray:
+    """SIMM 곡률 척도 함수 SF(D) = 0.5 min(1, 14 / D), D = 만기 일수 (1년 = 365일)."""
+    d = np.maximum(np.asarray(expiry_years, dtype=float) * 365.0, 1e-9)
+    return 0.5 * np.minimum(1.0, 14.0 / d)
+
+
+def simm_curvature_margin(cvr_vertex: np.ndarray, version: str) -> float | None:
+    """통화 하나의 IR 곡률 마진 (SIMM 11(c)~(d)): K = sqrt(CVR rho^2 CVR), theta = min(sum CVR / sum |CVR|, 0),
+    lambda = (Phi^-1(99.5%)^2 - 1)(1 + theta) - theta, 마진 = max(sum CVR + lambda K, 0) x HVR_IR^-2."""
+    prm = PARAMS[version]
+    if prm.get("hvr_ir") is None:
+        return None
+    tot = float(cvr_vertex.sum())
+    absum = float(np.abs(cvr_vertex).sum())
+    if absum == 0:
+        return 0.0
+    k = float(np.sqrt(max(cvr_vertex @ (prm["tenor_corr"] ** 2) @ cvr_vertex, 0.0)))
+    theta = min(tot / absum, 0.0)
+    lam = (Z995**2 - 1) * (1 + theta) - theta
+    return max(tot + lam * k, 0.0) / prm["hvr_ir"] ** 2
+
+
+def simm_im(trade: Trade, t: float, m: MarketData, version: str, vega_vr: np.ndarray | None = None,
+            curv_cvr: np.ndarray | None = None) -> float:
+    """t 시점 SIMM IM (원화). 오늘 커브의 선도와 선도환율로 남은 현금흐름을 평가한다.
+    vega_vr, curv_cvr: 콜러블 헤지의 IR vega·곡률 위험 노출 (vertex별, 원화). IR 위험군 마진 = delta + vega + 곡률 (5절)."""
     if trade.product == "FXFWD":
         return 0.0
     prm = PARAMS[version]
@@ -213,20 +269,42 @@ def simm_im(trade: Trade, t: float, m: MarketData, version: str) -> float:
     kk, ss = np.array(kk), np.array(ss)
     ir2 = (kk**2).sum() + prm["gamma"] * (ss.sum() ** 2 - (ss**2).sum())
     ir = np.sqrt(max(ir2, 0.0))
+    if vega_vr is not None:
+        ir += simm_vega_margin(vega_vr, version) or 0.0
+    if curv_cvr is not None:
+        ir += simm_curvature_margin(curv_cvr, version) or 0.0
     ws_fx = np.array([prm["rw_fx"] * 0.01 * v for c, v in fx_pv.items() if c != "USD"])
     fx2 = (ws_fx**2).sum() + prm["rho_fx"] * (ws_fx.sum() ** 2 - (ws_fx**2).sum())
     fxm = np.sqrt(max(fx2, 0.0))
     return float(np.sqrt(ir**2 + fxm**2 + 2 * prm["psi_ir_fx"] * ir * fxm))
 
 
-def im_profile(trade: Trade, times: np.ndarray, m: MarketData, version: str) -> np.ndarray:
+def im_profile(trade: Trade, times: np.ndarray, m: MarketData, version: str, vega=None) -> np.ndarray:
     """시점별 IM. 시뮬레이션 노드마다 직접 계산한다 (마지막 지급 시점부터 0).
 
     예전에는 연 단위 격자에서 구해 선형 보간했는데, 연 지급 거래는 지급일이 격자 바로 뒤라 격자 값이 모두 지급 직전
     (남은 쿠폰 포함) IM이 되어 IM이 체계적으로 과대했다(지급 직후 계단 하락을 놓침, Run C L-038). 노드에서 직접 계산하면 보간 편향이 없다.
     """
     end = m.end_time(trade)
-    return np.array([simm_im(trade, float(t), m, version) if t < end - 1e-9 else 0.0 for t in times])
+    if vega is None:
+        return np.array([simm_im(trade, float(t), m, version) if t < end - 1e-9 else 0.0 for t in times])
+    # 콜러블 헤지 (callable.vega_profile): 콜일 - t를 만기로. vega는 은행 기준이다.
+    # 이 IM은 SA-CCR에서 받은 IM(딜러가 낸 IM)으로 쓰므로 곡률은 딜러 쪽 부호(-vega)로 계산한다 (vega 마진은 부호 무관)
+    calls, vr = vega
+    ccy = trade.legs[0].ccy
+    out = []
+    for i, t in enumerate(times):
+        if t >= end - 1e-9:
+            out.append(0.0)
+            continue
+        live = calls > t + 1e-9
+        if not live.any():
+            out.append(simm_im(trade, float(t), m, version))
+            continue
+        e = calls[live] - t
+        v = vr[i, live] * float(m.fwd_fx(ccy, t))
+        out.append(simm_im(trade, float(t), m, version, vega_by_vertex(e, v), vega_by_vertex(e, -curvature_sf(e) * v)))
+    return np.array(out)
 
 
 # ---------------------------------------------------------------------------
