@@ -19,7 +19,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .market import MarketData
-from .trade import BankParams, Leg, Trade
+from .trade import BankParams, Leg, Trade, fixed_amounts
 
 
 @dataclass
@@ -177,8 +177,8 @@ LIVE_EPS = 1e-9   # 지급일 = t인 현금흐름은 아직 남은 것으로 본
 def leg_amounts_today(leg: Leg, trade: Trade, m: MarketData) -> tuple[np.ndarray, np.ndarray]:
     """(지급 시점, 금액) 오늘 커브 기준. 변동 다리는 오늘의 선도로 추정. 만기 원금 포함(설정 시)."""
     sc = m.schedule(trade, leg)
-    if leg.kind == "fixed":
-        amt = leg.notional * leg.rate * sc.accr
+    if leg.kind != "float":
+        amt = fixed_amounts(leg, sc.accr)
     else:
         proj = m.proj[leg.ccy]
         amt = leg.notional * (proj.df(sc.start) / proj.df(sc.pay) - 1 + leg.rate * sc.accr)
@@ -199,6 +199,7 @@ def leg_value_paths(leg: Leg, trade: Trade, m: MarketData, s: Scenario,
     disc = m.disc_for(leg)
     sc = m.schedule(trade, leg)
     pay, start, accr = sc.pay, sc.start, sc.accr
+    fixed_all = fixed_amounts(leg, accr) if leg.kind != "float" else None
     k = s.kappa[leg.ccy]
     out = np.zeros((s.x[leg.ccy].shape[0], len(s.times)))
     for i, t in enumerate(s.times):
@@ -209,8 +210,8 @@ def leg_value_paths(leg: Leg, trade: Trade, m: MarketData, s: Scenario,
         xt, vt = s.x[leg.ccy][:, i], s.var[leg.ccy][i]
         b = _b(np.maximum(p_i - t, 0.0), k)
         dfs = (disc.df(p_i) / disc.df(t))[None, :] * np.exp(-np.outer(xt, b) - 0.5 * b**2 * vt)
-        if leg.kind == "fixed":
-            amt = np.broadcast_to(leg.notional * leg.rate * ac_i, dfs.shape).copy()
+        if leg.kind != "float":
+            amt = np.broadcast_to(fixed_all[live], dfs.shape).copy()
         else:
             proj = m.proj[leg.ccy]
             fwd_today = proj.df(st_i) / proj.df(p_i) - 1
@@ -270,6 +271,8 @@ def remaining_value_ratio(leg: Leg, trade: Trade, m: MarketData, times: np.ndarr
     else:
         sc = m.schedule(trade, leg)
         pay, amt, ccy, disc = sc.pay, sc.accr, leg.ccy, m.disc_for(leg)
+        if leg.kind == "zero":   # 제로 다리의 라인피는 만기 한 번에 들어온다
+            pay, amt = pay[-1:], np.ones(1)
     fwd = _forward_of(pay, amt, ccy, disc, m, times)
     return fwd / fwd[0] if fwd[0] else np.zeros_like(times)
 
@@ -292,4 +295,8 @@ def receivable_df(leg: Leg, trade: Trade, m: MarketData, times: np.ndarray) -> n
 def leg_annuity_krw(leg: Leg, trade: Trade, m: MarketData) -> float:
     """다리 금리 1(=100%)당 현재가치, 원화. 수수료 bp 환산에 쓴다."""
     sc = m.schedule(trade, leg)
+    if leg.kind == "zero":   # d/dr [N x (prod(1 + r a) - 1)] x DF(만기)
+        acc = np.asarray(sc.accr, dtype=float)
+        d = leg.notional * np.prod(1 + leg.rate * acc) * np.sum(acc / (1 + leg.rate * acc))
+        return float(d * m.disc_for(leg).df(sc.pay[-1]) * m.spot[leg.ccy])
     return float(leg.notional * (sc.accr * m.disc_for(leg).df(sc.pay)).sum() * m.spot[leg.ccy])

@@ -32,11 +32,13 @@ import numpy as np
 from .engine import (leg_annuity_krw, leg_value_today, receivable_df, remaining_value_ratio, simulate,
                      trade_forward_value, trade_value_paths, trade_value_today)
 from .market import MarketData
+from . import callable as cl
 from .regcap import capital_paths, ccp_im_profile, im_profile, sa_ccr_ead
 from .trade import BankParams, Counterparty, Deal, Trade, collateralised, untradable
 
 
-def market_hedge(client_trade: Trade, m: MarketData, dealer: Counterparty | None = None) -> Trade:
+def market_hedge(client_trade: Trade, m: MarketData, dealer: Counterparty | None = None,
+                 p: BankParams | None = None) -> Trade:
     """딜러 라인·CCP 헤지: 고객 거래의 반대 포지션을 시장가(거래일 가치 0)로 체결한다.
 
     dealer를 주면 그 상대방의 담보 통화 커브로 평가한 시장가다 (collateralised, M24. KRW CSA 딜러면 CD 커브 할인).
@@ -44,7 +46,10 @@ def market_hedge(client_trade: Trade, m: MarketData, dealer: Counterparty | None
     통화스왑: 미러 거래의 은행 지급 다리 금리(변동이면 스프레드)를 바꿔 가치 0으로 맞춘다.
     IRS·OIS (CCP 헤지): 미러 거래의 고정금리 다리 금리를 바꿔 가치 0으로 맞춘다.
     FX 선도: 미러 거래의 KRW 다리 금액(= 선도환율)을 바꿔 가치 0으로 맞춘다. KRW 다리가 없으면 지급 다리.
+    콜러블(M31): 미러(예금은 같은 쿠폰의 콜러블 스왑)의 고정·제로 금리를 콜 반영 가치 0으로 맞춘다 (callable.par_hedge).
     """
+    if client_trade.call is not None:
+        return cl.par_hedge(client_trade, m, p or BankParams(), dealer)
     hedge = collateralised(client_trade.mirrored(), dealer)
     if client_trade.product == "FXFWD":
         idx = next((i for i, l in enumerate(hedge.legs) if l.ccy == "KRW"), hedge.leg("pay"))
@@ -55,7 +60,7 @@ def market_hedge(client_trade: Trade, m: MarketData, dealer: Counterparty | None
         legs[idx] = replace(leg, notional=leg.notional * (-v_other / v_leg))
         return replace(hedge, legs=legs)
     if client_trade.product == "IRS":
-        idx = next(i for i, l in enumerate(hedge.legs) if l.kind == "fixed")
+        idx = next(i for i, l in enumerate(hedge.legs) if l.kind in ("fixed", "zero"))
     else:
         idx = hedge.leg("pay")
     leg = hedge.legs[idx]
@@ -68,17 +73,24 @@ def par_client(client_trade: Trade, m: MarketData) -> Trade:
 
     IRS·OIS는 고정금리 다리를 조정한다.
     """
+    if client_trade.call is not None and client_trade.form == "deposit":
+        h = market_hedge(client_trade, m)
+        rate = next(l for l in h.legs if l.kind in ("fixed", "zero")).rate
+        return replace(client_trade, legs=[replace(client_trade.legs[0], rate=rate)])
     return market_hedge(client_trade, m).mirrored()
 
 
 def market_gap(client_trade: Trade, m: MarketData) -> float:
     """고객 거래(라인피 전)의 시장가 대비 차이, Trade.favoured 단위 (통화스왑·IRS: 연 소수, FX: 원/외화 1단위).
 
-    양수 = 은행에 유리(이미 라인피처럼 받는 오프마켓).
+    양수 = 은행에 유리(이미 라인피처럼 받는 오프마켓). 콜러블은 콜 반영 가치 / 콜 반영 조정 단위 가치.
     """
+    if client_trade.call is not None:
+        p = BankParams()
+        return cl.client_value_today(client_trade, m, p) / cl.unit_value(client_trade, "client", m, p)
     v0 = trade_value_today(client_trade, m)
     if client_trade.product == "IRS":
-        idx = next(i for i, l in enumerate(client_trade.legs) if l.kind == "fixed")
+        idx = next(i for i, l in enumerate(client_trade.legs) if l.kind in ("fixed", "zero"))
         leg = client_trade.legs[idx]
         return v0 / leg_annuity_krw(leg, client_trade, m)
     if client_trade.product == "FXFWD":
@@ -163,6 +175,8 @@ class Run:
     op_rate: np.ndarray | None = None          # 그 격자의 KVA 조달금리 r(t)
     receivable_rate: np.ndarray | None = None  # r_d(t) 미수의 할인 이자율, 구간 [t, t+dt]
     ee: dict | None = None                     # "고객"·"딜러" -> 시점별 E[max(V, 0)] (원, 담보 전). 은행 관리회계 E/L 비교용 (bank_el)
+    alive: np.ndarray | None = None            # 콜러블: 시점별 콜 전 비율 (시뮬레이션 측도). 콜 없는 거래는 None
+    call: dict | None = None                   # 콜러블: {"times": 콜일, "prob": 누적 콜 확률, "sigma": 보정 sigma, "kappa": kappa}
     params: BankParams = field(repr=False, default=None)
 
     def _sum(self, prefix: str) -> float:
@@ -295,7 +309,13 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
     w_kva = _kva_weights(times, h, r)
 
     parties = [("고객", deal.client, deal.client_trade), ("딜러", deal.dealer, deal.hedge_trade)]
-    values = {name: trade_value_paths(tr, m, s) for name, _, tr in parties}
+    callable_deal = deal.hedge_trade.call is not None
+    if callable_deal:   # 콜러블 (M31): 딜러 최적 콜, 고객 동시 콜. 콜된 경로는 그 뒤 가치·EAD 0
+        cp_res = cl.deal_paths(deal.client_trade, deal.hedge_trade, m, s, p)
+        values, alive_paths = cp_res.values, cp_res.alive
+    else:
+        values = {name: trade_value_paths(tr, m, s) for name, _, tr in parties}
+        alive_paths = None
     n_paths = values["고객"].shape[0]
 
     costs, capital, rwa = {}, {}, {}
@@ -318,7 +338,13 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
             im_post = im_recv = np.zeros_like(times)
         if name == "딜러":
             im_dealer = im_post
+        if tr.form == "deposit":   # 예금은 파생이 아니다: 고객 신용·CVA 자본, E/L 없음. 조달(B)에는 들어간다 (M33)
+            unc += v
+            unc_fwd += v.mean(axis=0)
+            continue
         ead = sa_ccr_ead(v, tr, times, s.fx, cp.csa, im_recv, end)
+        if alive_paths is not None:
+            ead = ead * alive_paths
         cap = capital_paths(ead, cp, times, p, end)
         for kind, key in (("신용", "ccr"), ("CVA", "cva")):
             label = f"{name} {kind}"
@@ -335,16 +361,21 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
             path_cost += mva
         else:
             unc += v
-            unc_fwd += trade_forward_value(tr, m, times)
+            unc_fwd += v.mean(axis=0) if callable_deal else trade_forward_value(tr, m, times)
             el_path = np.maximum(v, 0) @ _el_weights(times, disc, cp.pd, cp.lgd)
             costs[f"E/L ({name})"] = float(el_path.mean())
             path_cost += el_path
 
-    v0c = trade_value_today(deal.client_trade, m)
-    v0h = trade_value_today(deal.hedge_trade, m)
+    if callable_deal:
+        v0c, v0h = cp_res.v0_client, cp_res.v0_hedge
+    else:
+        v0c = trade_value_today(deal.client_trade, m)
+        v0h = trade_value_today(deal.hedge_trade, m)
     side, idx = _solve_leg(deal)
     tr = deal.hedge_trade if side == "hedge" else deal.client_trade
     g = (v0c + v0h + min(deal.upfront_krw, 0.0)) * remaining_value_ratio(tr.legs[idx], tr, m, times)
+    if alive_paths is not None:   # 콜되면 남은 라인피도 사라진다 (기대값 근사)
+        g = g * alive_paths.mean(axis=0)
     # 미수에 묶인 자본: K 중 min(G, K)는 r 대신 미수의 할인 이자 r_d만 번다 -> (r - r_d) x min(G, K)를 KVA에 더한다 (L-076)
     r_d = -np.diff(np.log(receivable_df(tr.legs[idx], tr, m, times))) / dt
     tied = np.minimum(np.maximum(g, 0.0)[None, :], cap_total)
@@ -377,7 +408,7 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
     net_path = _pair_mean(day1 - path_cost, p.antithetic)
     client_v = values["고객"]
     mc_check = None
-    if min(s.kappa.values()) < 0:   # 음수 평균회귀(M14 허용 범위)일 때만 시뮬레이션 수렴을 점검한다
+    if min(s.kappa.values()) < 0 and not callable_deal:   # 음수 평균회귀(M14 허용 범위)일 때만 시뮬레이션 수렴을 점검한다
         checks = [mc_martingale_check(values[name], trade_forward_value(tr, m, times), p.antithetic)
                   for name, _, tr in parties]
         mc_check = max(checks, key=lambda c: c[0] / max(c[1], 1))
@@ -391,6 +422,9 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
         fund_need=need, fund_surplus=surplus, fund_expected=expected_b, im=im_dealer, ftp=sp,
         funding_rate=r, disc=disc, net_se=float(net_path.std(ddof=1) / np.sqrt(len(net_path))), params=p, mc_check=mc_check,
         ee={name: np.maximum(values[name], 0).mean(axis=0) for name, _, _ in parties},
+        alive=alive_paths.mean(axis=0) if alive_paths is not None else None,
+        call=({"times": cp_res.sol.calls, "prob": cp_res.call_prob, "sigma": cp_res.sol.lgm.sigma,
+               "kappa": cp_res.sol.lgm.kappa} if callable_deal else None),
         kappa=dict(s.kappa), tied_capital=tied.mean(axis=0), receivable_rate=r_d, op_times=op_t, op_capital=op_k, op_rate=op_r,
     )
 
@@ -401,6 +435,8 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
 def _solve_leg(deal: Deal) -> tuple[str, int]:
     if deal.solve_on == "hedge":
         return "hedge", deal.hedge_trade.leg("pay")
+    if deal.client_trade.form == "deposit":
+        return "client", deal.client_trade.leg("pay")
     return "client", deal.client_trade.leg("receive")
 
 
@@ -415,6 +451,8 @@ def fee_unit_pv(deal: Deal, m: MarketData) -> float:
     """조정 단위 1(통화스왑·IRS: 금리 100%, FX 선도: 1원/외화 1단위)의 원화 현재가치."""
     side, idx = _solve_leg(deal)
     tr = deal.hedge_trade if side == "hedge" else deal.client_trade
+    if deal.hedge_trade.call is not None:
+        return cl.unit_value(deal.client_trade, side, m, BankParams(), hedge=deal.hedge_trade)
     if tr.product == "FXFWD":
         fx_leg = next(l for l in tr.legs if l.ccy != "KRW")
         k = next(l for l in tr.legs if l.ccy == "KRW")

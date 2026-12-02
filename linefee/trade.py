@@ -6,6 +6,8 @@
 """
 from dataclasses import dataclass, field, replace
 
+import numpy as np
+
 # BA-CVA 위험가중치 (시행세칙 별표3 313.(2), CRE50.16). (투자등급, 투기등급·무등급)
 BA_CVA_RW = {
     "국가·중앙은행·MDB": (0.005, 0.020),
@@ -24,8 +26,8 @@ class Leg:
     ccy: str                     # KRW, USD, JPY
     notional: float              # 해당 통화 금액 (예: 100억엔 = 1e10)
     direction: str               # "receive" | "pay" (은행 기준)
-    kind: str = "fixed"          # "fixed" | "float"
-    rate: float = 0.0            # fixed: 연 금리, float: 가산 스프레드 (소수)
+    kind: str = "fixed"          # "fixed" | "float" | "zero" (제로: 기간마다 (1 + 금리 x 일수 비율)로 복리, 만기에 명목 x (누적 - 1) 한 번)
+    rate: float = 0.0            # fixed·zero: 연 금리, float: 가산 스프레드 (소수)
     freq: int = 1                # 연 지급 횟수 (지급일은 MarketData.schedule: 실제 영업일·결제일 기준)
     day_count: str = "ACT/365"   # 이자 일수 계산: "ACT/365"(ACT/365F) | "ACT/360"
     final_exchange: bool = True  # 만기 원금 교환. 거래일 원금 교환은 현물 결제로 보고 제외
@@ -40,14 +42,46 @@ class Leg:
         return replace(self, direction="pay" if self.direction == "receive" else "receive")
 
 
+def fixed_amounts(leg: Leg, accr: np.ndarray) -> np.ndarray:
+    """고정·제로 다리의 기간별 지급액 (원금 제외). 제로는 마지막 지급일에만 명목 x (prod(1 + 금리 x 일수 비율) - 1)."""
+    accr = np.asarray(accr, dtype=float)
+    if leg.kind == "zero":
+        out = np.zeros_like(accr)
+        out[-1] = leg.notional * (np.prod(1 + leg.rate * accr) - 1)
+        return out
+    return leg.notional * leg.rate * accr
+
+
+def zero_accrual(leg: Leg, accr: np.ndarray, k: int) -> float:
+    """제로 다리의 k번째 지급일(0부터)까지 누적 계수 prod_{i<=k}(1 + 금리 x 일수 비율)."""
+    return float(np.prod(1 + leg.rate * np.asarray(accr[: k + 1], dtype=float)))
+
+
+@dataclass
+class CallSpec:
+    """콜(조기 종료) 조건 (DECISIONS M31). 콜일 = 고정·제로 다리 지급일 중 시작일부터 first년 이후, 연 freq회 (만기일 제외).
+
+    holder: 콜 권리자. 고객 거래는 "bank"(은행이 고객에게서 산 권리), 헤지는 "counterparty"(딜러가 은행에게서 산 권리).
+    딜러가 시장 기준으로 최적 콜하고, 은행은 같은 날 고객 거래를 콜한다 (동시 행사).
+    """
+    first: float = 1.0           # 콜 금지 기간 (년)
+    freq: int = 1                # 연 콜 횟수 (고정·제로 다리 지급 횟수의 약수)
+    holder: str = "bank"
+
+    def flipped(self) -> "CallSpec":
+        return replace(self, holder="counterparty" if self.holder == "bank" else "bank")
+
+
 @dataclass
 class Trade:
     legs: list
     maturity: float              # 년 (개월 단위로 반올림해 시작일 + 만기로 만기일을 잡는다)
     product: str = "CCS"         # "CCS" | "FXFWD" | "IRS" (원화 IRS·달러 OIS, 같은 통화 두 다리)
+    call: CallSpec | None = None # 콜러블 (IRS만, M31)
+    form: str = "swap"           # "swap" | "deposit" (예금형 고객 거래: 은행 지급 다리 하나, 만기 원금 포함. 거래일에 원금을 받는다)
 
     def mirrored(self) -> "Trade":
-        return replace(self, legs=[leg.flipped() for leg in self.legs])
+        return replace(self, legs=[leg.flipped() for leg in self.legs], call=self.call.flipped() if self.call else None)
 
     def leg(self, direction: str) -> int:
         """해당 방향 다리의 위치 (2다리 거래 가정)."""
@@ -76,6 +110,8 @@ class Trade:
             sgn = 1.0 if legs[k].direction == "receive" else -1.0
             legs[k] = replace(legs[k], notional=legs[k].notional + sgn * delta * fx_leg.notional)
             return replace(self, legs=legs)
+        if self.form == "deposit":   # 예금: 은행이 주는 금리를 낮춘다
+            return self.bumped(self.leg("pay"), -delta)
         return self.bumped(self.leg(side), delta if side == "receive" else -delta)
 
     @property
@@ -211,6 +247,17 @@ def fee_delta(trade: Trade, fee: float) -> float:
     return fee if trade.product == "FXFWD" else fee / 1e4
 
 
+def deposit_hedge(deposit: Trade, float_freq: int | None = None) -> Trade:
+    """예금의 BTB 헤지 (M33): 딜러에게서 예금과 같은 쿠폰(이표·제로, 원금 없음)을 받고 변동금리(스프레드 0)를 낸다.
+    변동 다리는 원화 CD 분기, 달러 SOFR 연 1회. 딜러가 콜 보유 (딜러가 콜하면 은행도 예금을 조기상환)."""
+    leg = deposit.legs[0]
+    recv = replace(leg, direction="receive", final_exchange=False)
+    flt = replace(leg, kind="float", rate=0.0, direction="pay", final_exchange=False,
+                  freq=float_freq or (4 if leg.ccy == "KRW" else 1))
+    call = replace(deposit.call, holder="counterparty") if deposit.call else None
+    return Trade([recv, flt], deposit.maturity, deposit.product, call=call)
+
+
 def build_deal(client_trade: Trade, client: Counterparty, dealer: Counterparty,
                hedge: Trade | None = None, fee_location: str = "client",
                fee: float = 0.0, upfront_krw: float = 0.0) -> Deal:
@@ -229,7 +276,7 @@ def build_deal(client_trade: Trade, client: Counterparty, dealer: Counterparty,
     if fee_location == "client" and fee:
         client_trade = no_fee.favoured("receive", fee_delta(no_fee, fee))
     if hedge is None:
-        hedge = no_fee.mirrored()
+        hedge = deposit_hedge(no_fee) if no_fee.form == "deposit" else no_fee.mirrored()
         if fee_location == "hedge" and fee:
             hedge = hedge.favoured("pay", fee_delta(hedge, fee))
     solve_on = "hedge" if fee_location == "hedge" else "client"

@@ -16,6 +16,7 @@ import pandas as pd
 import streamlit as st
 
 import linefee.bank_el
+import linefee.callable
 import linefee.curves
 import linefee.engine
 import linefee.market
@@ -26,7 +27,7 @@ import linefee.trade
 # 서버 실행 중 엔진 파일이 바뀌면 다시 읽는다. Streamlit은 app.py만 다시 실행하고
 # 이미 import한 하위 모듈은 그대로 둘 수 있어, 바뀐 계산 코드가 반영되지 않는 경우가 있었다.
 _ENGINE = ["linefee.curves", "linefee.market", "linefee.trade", "linefee.engine", "simm", "linefee.regcap",
-           "linefee.pricing", "linefee.bank_el"]   # simm은 linefee.regcap이 from simm import ...로 묶으므로 그보다 먼저
+           "linefee.callable", "linefee.pricing", "linefee.bank_el"]   # simm은 linefee.regcap이 from simm import ...로 묶으므로 그보다 먼저
 
 
 @st.cache_resource
@@ -52,7 +53,8 @@ from linefee.bank_el import bank_el  # noqa: E402
 from linefee.engine import trade_value_today  # noqa: E402
 from linefee.pricing import (Run, annual_pnl, breakeven, fee_unit_pv, market_gap,  # noqa: E402
                              market_hedge, par_client, run)
-from linefee.trade import (BA_CVA_RW, CCP_REG_MPOR_DAYS, CSA, BankParams, Counterparty, Leg, Trade,  # noqa: E402
+from linefee import callable as cl  # noqa: E402
+from linefee.trade import (BA_CVA_RW, CCP_REG_MPOR_DAYS, CSA, BankParams, CallSpec, Counterparty, Leg, Trade,  # noqa: E402
                            build_deal, fee_delta, untradable)
 from ui import ccf, store  # noqa: E402
 
@@ -64,6 +66,9 @@ SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100"]   # 범주색 1~4번 (고�
 BTB, LINE, DIRECT = "BTB (헤지도 같은 오프마켓, 라인피 제외)", "딜러 라인 (Par 헤지)", "직접 입력 (BTB 헤지 조건)"
 HEDGE_MODES = {BTB: "btb", LINE: "line", DIRECT: "direct"}
 IRS_HEDGES = {"CCP": "ccp", "BTB (딜러)": "btb", "딜러 라인 (Par)": "line"}   # 원화 IRS·달러 OIS 헤지 상대
+CALL_HEDGES = {"BTB (딜러)": "btb", "딜러 라인 (Par)": "line"}   # 콜러블은 청산 불가 (M31)
+CALL_FORMS = ["스왑", "예금"]
+CALL_KINDS = ["이표", "제로"]
 
 
 PRODUCTS = {"CCS": "통화스왑", "FXFWD": "FX 선도", "KRWIRS": "원화 IRS", "USDOIS": "달러 OIS"}
@@ -100,6 +105,8 @@ def leg_words(leg: Leg) -> str:
     amt = f"{leg.ccy} {money_ko(leg.notional, leg.ccy)}"
     if leg.kind == "fixed" and leg.rate != 0:
         return f"{amt} 고정 {leg.rate * 100:.4f}%"
+    if leg.kind == "zero":
+        return f"{amt} 제로 {leg.rate * 100:.4f}% (연 복리, 만기·콜일에 누적 지급)"
     if leg.kind == "float":
         return f"{amt} {FLOAT_INDEX[leg.ccy]} + {leg.rate * 1e4:.2f}bp"
     return amt
@@ -211,11 +218,21 @@ def make_irs(product: str) -> Trade:
     unit = UNIT[ccy][0]
     recv_fixed = ss.get("irs_dir", IRS_DIRS[0]) == IRS_DIRS[0]
     n = ss.get("irs_amt", 0.0) * unit
-    fixed = Leg(ccy, n, "receive" if recv_fixed else "pay", "fixed", ss.get("irs_rate", 0.0) / 100,
-                freq, dc, False, "local")
+    rate = ss.get("irs_rate", 0.0) / 100
+    call = None
+    kind, ffreq = "fixed", freq
+    if ss.get("call_on"):   # 콜러블 (M31): 은행이 콜 보유. 제로는 연 복리·연 1회 콜
+        kind = "zero" if ss.get("call_kind") == "제로" else "fixed"
+        ffreq = 1 if kind == "zero" else freq
+        cfreq = 1 if kind == "zero" else min(int(ss.get("call_freq", 1)), ffreq)
+        call = CallSpec(float(ss.get("call_first", 1.0)), cfreq, "bank")
+        if ss.get("call_form") == "예금":   # 예금: 은행이 쿠폰·원금을 낸다 (거래일에 원금을 받음)
+            return Trade([Leg(ccy, n, "pay", kind, rate, ffreq, dc, True, "local")], ss.get("mat", 5.0), "IRS",
+                         call=call, form="deposit")
+    fixed = Leg(ccy, n, "receive" if recv_fixed else "pay", kind, rate, ffreq, dc, False, "local")
     flt = Leg(ccy, n, "pay" if recv_fixed else "receive", "float", ss.get("irs_spread", 0.0) / 1e4,
               freq, dc, False, "local")
-    return Trade([fixed, flt] if recv_fixed else [flt, fixed], ss.get("mat", 5.0), "IRS")
+    return Trade([fixed, flt] if recv_fixed else [flt, fixed], ss.get("mat", 5.0), "IRS", call=call)
 
 
 def set_irs_par():
@@ -225,8 +242,11 @@ def set_irs_par():
     ccy = IRS_CONV[ss["product"]][0]
     if ccy not in m.local or ss.get("irs_amt", 0) <= 0:
         return
-    hedge = market_hedge(make_irs(ss["product"]), m)
-    ss["irs_rate"] = round(next(l for l in hedge.legs if l.kind == "fixed").rate * 100, 4)
+    tr = make_irs(ss["product"])
+    if tr.call is not None and (ccy not in m.swpt or tr.call.first >= tr.maturity):
+        return   # 스왑션 변동성이 없거나 콜일이 없으면 그대로 둔다 (계산 버튼에서 오류로 알린다)
+    hedge = market_hedge(tr, m, p=store.load_params())
+    ss["irs_rate"] = round(next(l for l in hedge.legs if l.kind in ("fixed", "zero")).rate * 100, 4)
 
 
 def _leg_from_state(prefix: str, direction: str, product: str) -> Leg:
@@ -306,7 +326,8 @@ if "initialized" not in st.session_state:
     st.session_state["market_src"] = list(MARKETS)[0]
     st.session_state["preset"] = "엔/원 30년 CCS (공공기관 A 중개)"
     load_preset()
-for _k, _v in {"irs_amt": 1000.0, "irs_dir": IRS_DIRS[0],
+for _k, _v in {"call_on": False, "call_form": CALL_FORMS[0], "call_kind": CALL_KINDS[0], "call_first": 1.0,
+               "call_freq": 1, "irs_amt": 1000.0, "irs_dir": IRS_DIRS[0],
                "irs_rate": 0.0, "irs_spread": 0.0, "fee_bp": 10.0, "fee_fx": 1.0}.items():
     st.session_state.setdefault(_k, _v)
 
@@ -351,17 +372,46 @@ def leg_inputs(prefix: str, title: str, direction: str, product: str) -> Leg:
 
 def irs_inputs(product: str) -> Trade:
     ccy, freq, dc, index = IRS_CONV[product]
+    ss = st.session_state
     st.caption(f"{PRODUCTS[product]}: 고정 vs {index}, 연 {freq}회 지급, {dc}, 원금 교환 없음, "
                f"{ccy} 담보 커브로 평가 (CCP 청산 기준). 만기를 바꾸면 고정금리가 그 만기의 시장 파 금리로 다시 채워진다")
+    call_on = st.checkbox("콜러블 (은행이 콜 보유, 헤지 딜러가 최적 콜하면 같은 날 고객 거래도 콜)", key="call_on",
+                          on_change=set_irs_par)
+    deposit = False
+    if call_on:
+        c = st.columns(4)
+        deposit = c[0].radio("고객 형태", CALL_FORMS, key="call_form", on_change=set_irs_par,
+                             help="스왑: 고객과 콜러블 스왑. 예금: 고객이 원금을 맡기고 은행이 쿠폰(이표·제로)과 원금을 준다. "
+                                  "예금은 파생이 아니라 고객 신용비용이 없고, 받은 원금은 FTP 조달 이익으로 본다") == "예금"
+        zero = c[1].radio("쿠폰", CALL_KINDS, key="call_kind", on_change=set_irs_par,
+                          help="제로: 연 복리로 쌓아 만기(콜되면 콜일)에 한 번에 지급") == "제로"
+        c[2].number_input("콜 금지 기간 (년)", key="call_first", min_value=0.25, step=0.25, on_change=set_irs_par)
+        opts = [1] if zero else [f for f in (1, 2, 4) if f <= freq]
+        if ss.get("call_freq") not in opts:
+            ss["call_freq"] = opts[0]
+        c[3].selectbox("연 콜 횟수", opts, key="call_freq", on_change=set_irs_par)
+        if ccy not in m.swpt:
+            st.warning(f"{ccy} 스왑션 변동성이 없어 콜러블을 계산할 수 없습니다. "
+                       + ("관리자에게 블룸버그 받기를 요청하세요." if ccy == "USD"
+                          else "데이터 폴더에 swaption_vol_KRW.csv(만기 x 기간, ATM 정규 변동성 bp)를 넣으세요."))
+        else:
+            st.caption(f"콜 판단·옵션 가치: 1요인 Hull-White를 co-terminal ATM 스왑션 정규 변동성({m.swpt[ccy]['source']})에 "
+                       "맞춰 딜러 최적 행사로 푼다. 노출은 기존 시뮬레이션 경로에서 콜되면 0")
     a, b = st.columns(2)
-    irs_amt = a.number_input(f"명목 ({UNIT[ccy][1]})", key="irs_amt", min_value=0.0, step=100.0, format="%.2f")
+    irs_amt = a.number_input(f"{'예금 원금' if deposit else '명목'} ({UNIT[ccy][1]})", key="irs_amt", min_value=0.0,
+                             step=100.0, format="%.2f")
     a.caption(f"= {money_ko(irs_amt * UNIT[ccy][0], ccy)}")
-    irs_dir = b.radio("방향", IRS_DIRS, key="irs_dir")
-    b.caption("고객이 고정금리를 " + ("지급한다 (은행이 고정을 받는다)" if irs_dir == IRS_DIRS[0]
-                                   else "받는다 (은행이 고정을 낸다)"))
-    a.number_input("고정금리 (%)", key="irs_rate", step=0.0001, format="%.4f",
-                   help="만기·스프레드를 바꾸면 시장 파 금리로 다시 채운다. 라인피는 아래에서 따로 넣는다")
-    b.number_input(f"{index} 가산 스프레드 (bp)", key="irs_spread", step=1.0, format="%.2f", on_change=set_irs_par)
+    if deposit:
+        b.markdown("**방향**: 고객이 예금, 은행이 쿠폰·원금 지급")
+    else:
+        irs_dir = b.radio("방향", IRS_DIRS, key="irs_dir")
+        b.caption("고객이 고정금리를 " + ("지급한다 (은행이 고정을 받는다)" if irs_dir == IRS_DIRS[0]
+                                       else "받는다 (은행이 고정을 낸다)"))
+    a.number_input("예금 금리 (%)" if deposit else ("제로 금리 (%)" if call_on and ss.get("call_kind") == "제로"
+                                                    else "고정금리 (%)"), key="irs_rate", step=0.0001, format="%.4f",
+                   help="만기·스프레드를 바꾸면 시장 파 금리(콜러블은 콜 반영 파 금리)로 다시 채운다. 라인피는 아래에서 따로 넣는다")
+    if not deposit:
+        b.number_input(f"{index} 가산 스프레드 (bp)", key="irs_spread", step=1.0, format="%.2f", on_change=set_irs_par)
     a.button("시장 파 금리로 채우기", on_click=set_irs_par)
     return make_irs(product)
 
@@ -760,7 +810,10 @@ a, b = st.columns(2)
 with a:
     client = cp_pick("cl_name", "고객", cl_names, master)
 with b:
-    irs_hedge = st.radio("헤지 상대", list(IRS_HEDGES), key="irs_hedge", horizontal=True,
+    _hedges = CALL_HEDGES if (is_irs and client_trade.call is not None) else IRS_HEDGES
+    if is_irs and st.session_state.get("irs_hedge") not in _hedges:
+        st.session_state["irs_hedge"] = list(_hedges)[0]
+    irs_hedge = st.radio("헤지 상대", list(_hedges), key="irs_hedge", horizontal=True,
                          help="CCP: 청산 Par 헤지. BTB: 딜러와 고객 거래와 같은 조건(비표준 일정·오프마켓 등 청산 불가 거래). "
                               "딜러 라인: 딜러와 양자 Par 헤지") if is_irs else None
     if is_irs and IRS_HEDGES[irs_hedge] == "ccp":
@@ -784,7 +837,7 @@ with b:
 
 st.subheader("3. 헤지와 수수료")
 if is_irs:
-    hedge_kind = IRS_HEDGES[irs_hedge]
+    hedge_kind = {**IRS_HEDGES, **CALL_HEDGES}[irs_hedge]
     st.caption({"ccp": "헤지는 CCP 청산 Par 거래. 계산 시 미러 거래의 고정금리를 조정해 거래일 가치 0으로 만든다.",
                 "btb": "헤지는 고객 거래와 같은 조건(라인피 제외)의 딜러 양자 거래. 넘어온 오프마켓만큼 거래일에 VM 지급.",
                 "line": "헤지는 딜러와 양자 Par 거래. 계산 시 미러 거래의 고정금리를 조정해 거래일 가치 0으로 만든다."}
@@ -813,6 +866,8 @@ elif hedge_kind == "line":
 RUN_C, RUN_H = ("고객 선도환율 마진", "헤지 선도환율 마진") if is_fx else ("고객 다리 running", "헤지 다리 running")
 fee_opts = {"btb": [RUN_C, RUN_H, "upfront"], "line": [RUN_C], "ccp": [RUN_C],
             "direct": [RUN_C, RUN_H]}[hedge_kind]
+if client_trade.call is not None:   # 콜러블: 고객 다리 running만 (콜되면 라인피도 멈춘다)
+    fee_opts = [RUN_C]
 c1, c2, c3 = st.columns(3)
 if st.session_state.get("fee_loc") not in fee_opts:
     st.session_state["fee_loc"] = fee_opts[0]
@@ -844,6 +899,12 @@ def validate() -> list[str]:
         if cp is not None and untradable(cp):
             errs.append(f"{who} 거래불가: 부도 등급(PD 100%) 상대방 ({cp.name}). 계산하지 않습니다 (DECISIONS M25)")
     trades = [client_trade] + ([hedge_trade] if hedge_trade else [])
+    if client_trade.call is not None:
+        ccy_c = client_trade.legs[0].ccy
+        if ccy_c not in m.swpt:
+            errs.append(f"{ccy_c} 스왑션 변동성이 없어 콜러블을 계산할 수 없음")
+        if client_trade.call.first >= client_trade.maturity:
+            errs.append("콜 금지 기간이 만기 이상: 콜일이 없음")
     if hedge_trade and (hedge_trade.currencies != client_trade.currencies or hedge_trade.product != client_trade.product):
         errs.append("직접 입력 헤지의 상품·통화 쌍이 고객 거래와 다름: 같은 상품, 같은 두 통화여야 헤지가 고객 위험을 상쇄함 "
                     f"(고객 {'/'.join(sorted(client_trade.currencies))}, 헤지 {'/'.join(sorted(hedge_trade.currencies))})")
@@ -852,6 +913,8 @@ def validate() -> list[str]:
             errs.append("통화스왑·FX 선도는 두 다리 통화가 달라야 함")
         if any(l.notional <= 0 for l in tr.legs):
             errs.append("명목이 0")
+        if tr.form == "deposit":
+            continue
         if any(l.ccy not in (m.local if l.discount == "local" else m.disc) for l in tr.legs):
             errs.append(f"선택한 시장 데이터({m.source})에 없는 통화·커브")
         if tr.product == "FXFWD" and "KRW" not in tr.currencies:
@@ -883,8 +946,20 @@ GAP_UNIT = ("원/100엔" if QU == 100 else "원/외화 1단위") if is_fx else "
 for _w in size_warnings([client_trade] + ([hedge_trade] if hedge_trade else []),
                         fee_in if (hedge_kind != "direct" and not is_fx and fee_loc != "upfront") else 0.0):
     st.warning(_w)
+def _callable_gap(trade: Trade) -> tuple[float, float]:
+    """콜러블 고객 거래의 (시장가 대비 차이, 콜 반영 가치). 계산이 무거워 입력이 같으면 다시 쓰지 않는다."""
+    key = repr((trade, m.source, m.as_of))
+    cache = st.session_state.setdefault("_callable_gap", {})
+    if key not in cache:
+        cache.clear()
+        p0 = store.load_params()
+        cache[key] = (market_gap(trade, m), cl.client_value_today(trade, m, p0))
+    return cache[key]
+
+
 if not validate():
-    gap = market_gap(client_trade, m) * (QU if is_fx else 1e4)
+    gap = (_callable_gap(client_trade)[0] if client_trade.call is not None else market_gap(client_trade, m)) \
+        * (QU if is_fx else 1e4)
     gap_txt_now = f"{gap:+,.2f}{'원' if is_fx else 'bp'}"
     if hedge_kind in ("line", "ccp"):
         tol = 0.05 if is_fx else 0.1
@@ -896,7 +971,9 @@ if not validate():
         else:
             st.caption(f"고객 조건(라인피 전)은 시장가입니다 (차이 {gap_txt_now}).")
     elif hedge_kind == "btb":
-        st.caption(f"넘어온 오프마켓 (라인피 전, 은행 기준): {trade_value_today(client_trade, m) / OKU:+,.1f}억 "
+        _v_off = (_callable_gap(client_trade)[1] if client_trade.call is not None
+                  else trade_value_today(client_trade, m))
+        st.caption(f"넘어온 오프마켓 (라인피 전, 은행 기준): {_v_off / OKU:+,.1f}억 "
                    f"= 고객 다리 {gap_txt_now}")
 
 
@@ -915,7 +992,9 @@ if st.button("계산", type="primary"):
         st.error(" / ".join(errs))
     else:
         sig = input_signature()
-        hedge_used = market_hedge(client_trade, m, dealer) if hedge_kind in ("line", "ccp") else hedge_trade
+        hedge_used = market_hedge(client_trade, m, dealer, params) if hedge_kind in ("line", "ccp") else hedge_trade
+        if hedge_used is None and client_trade.form == "deposit":   # 예금 BTB: 같은 쿠폰의 콜러블 스왑 (딜러 콜 보유)
+            hedge_used = cl.deposit_hedge(client_trade)
         deal = build_deal(client_trade, client, dealer, hedge=hedge_used, fee_location=loc_key,
                           fee=fee_in, upfront_krw=upfront * OKU)
         with st.spinner("시뮬레이션 중"):
@@ -1019,7 +1098,9 @@ if res:
         f"**입력 요약** (이 결과를 계산한 입력)  \n"
         f"상품 {PRODUCTS[res.get('product_key', ct.product)]}, 만기 {ct.maturity:g}년  \n"
         f"{leg_txt}  \n"
-        f"고객 {deal.client.name}, 헤지 {deal.dealer.name} ({hk}), 라인피 {fee_txt}")
+        f"고객 {deal.client.name}, 헤지 {deal.dealer.name} ({hk}), 라인피 {fee_txt}"
+        + (f"  \n콜러블 {'예금' if ct.form == 'deposit' else '스왑'}: 콜 금지 {ct.call.first:g}년, 연 {ct.call.freq}회 콜 "
+           "(헤지 딜러 최적 콜, 같은 날 고객 거래 콜)" if ct.call else ""))
     # 계산에 쓴 주요 파라미터 (L-091): 사후에 어떤 값으로 낸 결과인지 알 수 있게
     kap = ("과거 추정 " if rp.rate_mean_reversion is None else "관리자 입력 ") + (
         ", ".join(f"{c} {v:.3f}" for c, v in r.kappa.items()) if r.kappa else "없음")
@@ -1071,6 +1152,12 @@ if res:
                    "(만기가 길고 음수 평균회귀가 클수록 심함).")
     st.caption(f"몬테카를로 표준오차: 자본비용 반영 손익 ±{r.net_se / OKU:,.2f}억 (±{abs(conv(r.net_se)):.2f} {UL}), "
                f"경로 {rp.n_paths:,}개 (대조 난수)")
+    if r.call is not None and len(r.call["times"]):
+        pr, tt = r.call["prob"], r.call["times"]
+        st.caption(f"콜러블: 콜일 {len(tt)}개 (첫 콜 {tt[0]:.2f}년). 시뮬레이션 경로 기준 누적 콜 확률: 첫 콜일 {pr[0]:.0%}, "
+                   f"{'5번째 콜일 ' + format(pr[4], '.0%') + ', ' if len(pr) > 4 else ''}마지막 콜일 {pr[-1]:.0%}. "
+                   f"보정 sigma {r.call['sigma'].min() * 1e4:.0f}~{r.call['sigma'].max() * 1e4:.0f}bp, "
+                   f"kappa {r.call['kappa']:+.3f}. 콜되면 남은 라인피도 받지 못한다 (라인피 bp는 콜 반영 연금 기준)")
     if hb is not None and hb >= 0.5:
         worst, h_at = r.worst_net()
         st.caption(f"요구수익률이 높아지면 KVA의 할인(e^-ht)이 커져 KVA가 다시 줄어든다. 0~50% 구간 최저 손익은 "

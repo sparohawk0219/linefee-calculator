@@ -57,6 +57,37 @@ TICKERS = {
     "vol_JPY": {n: f"JPYKRWV{n}Y Curncy" for n in VOL_TENORS},
     "vol_USDJPY": {n: f"USDJPYV{n}Y Curncy" for n in VOL_TENORS},
 }
+# 스왑션 ATM 정규 변동성 (bp, 콜러블 M32). 커브 스냅샷과 따로 swaption_snapshot.json에 둔다 (기존 거래 값은 바뀌지 않음)
+SWPT_SNAPSHOT = Path(__file__).with_name("swaption_snapshot.json")
+SWPT_EXPIRIES = ["1M", "3M", "6M", "1Y", "2Y", "3Y", "4Y", "5Y", "7Y", "10Y", "12Y", "15Y", "20Y", "25Y", "30Y"]
+SWPT_TENORS = [1, 2, 3, 4, 5, 7, 10, 12, 15, 20, 25, 30]
+_SWPT_LETTER = {10: "J", 12: "L", 15: "O", 20: "T", 25: "Y", 30: "Z"}   # 만기 10년 이상 + 기간 10년 이상 티커의 만기 코드
+
+
+def swpt_ticker_usd(expiry: str, tenor: int) -> str:
+    """USD SOFR 스왑션 ATM 정규 변동성 (ICAP). 예: 1Y10Y = USSNA110, 10Y10Y = USSNAJ10, 10Y5Y = USSNA105."""
+    if expiry.endswith("M"):
+        code = {"1M": "A", "3M": "C", "6M": "F"}[expiry]
+    else:
+        n = int(expiry[:-1])
+        code = _SWPT_LETTER[n] if n >= 10 and tenor >= 10 else str(n)
+    return f"USSNA{code}{tenor} ICPL Curncy"
+
+
+# 원화: 온쇼어 CD 스왑션 변동성(KWSN)은 BVOL이라 못 받는다. KRW ND KOFR 스왑션 로그정규 변동성(KWNV, BGN)을 받아
+# 읽을 때 CD 커브 선도 스왑금리를 곱해 정규 변동성으로 바꾼다 (2026-12-02 대조: 온쇼어 CD 스트래들 프리미엄 KWSP에서 역산한 값보다 1.5~2bp 낮음)
+SWPT_KRW_EXP = {"1M": "0A", "3M": "0C", "6M": "0F", "1Y": "01", "2Y": "02", "3Y": "03", "4Y": "04", "5Y": "05",
+                "7Y": "07", "10Y": "10", "15Y": "15", "20Y": "20"}
+
+
+def swpt_ticker_krw(expiry: str, tenor: int) -> str:
+    return f"KWNV{SWPT_KRW_EXP[expiry]}{tenor:02d} Curncy"
+
+
+def expiry_years(label: str) -> float:
+    return int(label[:-1]) / 12 if label.endswith("M") else float(label[:-1])
+
+
 FX_POINT_SCALE = {"USD": 1.0, "JPY": 100.0}   # 블룸버그 FWD_SCALE: KRW 0자리, JPY 2자리
 
 HIST_TENOR = 10
@@ -260,10 +291,135 @@ def fetch(years: int = 5, path: Path = SNAPSHOT) -> dict:
         snap["hist"]["kappa_vols"] = {f: {str(n): v for n, v in d.items()} for f, d in kvols.items()}
         snap["hist"]["kappa_tickers"] = {f: {str(n): ts for n, ts in g.items()} for f, g in KAPPA_TICKERS.items()}
     check_snapshot(snap)   # 필수 호가가 빠졌으면 여기서 예외: 기존 파일은 그대로 둔다 (L-022)
+    try:                   # 스왑션 변동성(콜러블 전용)은 따로 저장한다. 실패해도 커브 스냅샷은 저장한다
+        fetch_swaptions()
+    except Exception as e:  # noqa: BLE001
+        snap["swaption_error"] = str(e)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(snap, indent=2, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, path)   # 다 쓴 뒤에 교체: 쓰다 실패해도 기존 스냅샷이 남는다
     return snap
+
+
+def fetch_swaptions(path: Path = SWPT_SNAPSHOT) -> dict:
+    """USD SOFR 스왑션 ATM 정규 변동성(bp) 격자를 받아 따로 저장한다. 티커 이름(NAME)이 만기·기간과 맞는 값만 쓴다.
+
+    원화 CD 스왑션은 블룸버그에서 값이 없어(2026-12-02 확인) 로컬 파일(swaption_vol_KRW.csv)로 넣는다.
+    """
+    from bbg import bdp
+
+    want = {(e, n): swpt_ticker_usd(e, n) for e in SWPT_EXPIRIES for n in SWPT_TENORS}
+    raw = bdp(list(want.values()), ["PX_LAST", "NAME"])
+    grid, missing = {}, []
+    for (e, n), t in want.items():
+        r = raw.get(t, {})
+        name = str(r.get("NAME", "")).replace(" ", "")
+        if "PX_LAST" in r and name.endswith(f"{e}{n}Y"):
+            grid[f"{e}{n}Y"] = float(r["PX_LAST"])
+        else:
+            missing.append(t)
+    want_k = {(e, n): swpt_ticker_krw(e, n) for e in SWPT_KRW_EXP for n in SWPT_TENORS}
+    raw_k = bdp(list(want_k.values()), ["PX_LAST", "NAME"])
+    grid_k = {}
+    for (e, n), t in want_k.items():
+        r = raw_k.get(t, {})
+        if "PX_LAST" in r and str(r.get("NAME", "")).replace(" ", "").startswith(f"KRWNDSWPT%VOLOIS{e}"):
+            grid_k[f"{e}{n}Y"] = float(r["PX_LAST"])
+    snap = {"as_of": prev_business_day(date.today()).isoformat(), "source": "Bloomberg ICAP (ICPL) PX_LAST, bp",
+            "USD": grid, "missing": missing,
+            "KRW_lognormal": grid_k, "KRW_source": "Bloomberg KRW ND KOFR 스왑션 %VOL (KWNV, BGN), %"}
+    if len(grid) < len(want) // 2:
+        raise ValueError(f"USD 스왑션 변동성을 {len(grid)}/{len(want)}개만 받아 저장하지 않습니다")
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(snap, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+    return snap
+
+
+def _swpt_grid(points: dict) -> dict | None:
+    """{"1Y10Y": bp, ...} -> {"exp": 년, "ten": 년, "vol": 소수 격자}. 빈 칸은 같은 만기의 기간 방향 선형 보간, 만기 행 전체가 비면 그 행을 뺀다."""
+    exps = [e for e in SWPT_EXPIRIES if any(k.startswith(e) and k[len(e):-1].isdigit() for k in points)]
+    tens = SWPT_TENORS
+    rows, keep = [], []
+    for e in exps:
+        vals = np.array([points.get(f"{e}{n}Y", np.nan) for n in tens], dtype=float)
+        ok = np.isfinite(vals) & (vals > 0)
+        if ok.sum() < 2:
+            continue
+        rows.append(np.interp(tens, np.array(tens)[ok], vals[ok]) / 1e4)
+        keep.append(expiry_years(e))
+    if len(rows) < 2:
+        return None
+    return {"exp": np.array(keep), "ten": np.array(tens, dtype=float), "vol": np.vstack(rows)}
+
+
+def read_swpt_csv(path: Path) -> dict:
+    """로컬 스왑션 변동성 표 (bp). 첫 줄: expiry,1Y,2Y,... / 다음 줄: 1Y,값,... -> {"1Y1Y": 값, ...}."""
+    import csv
+    out = {}
+    with open(path, encoding="utf-8-sig") as f:
+        rows = list(csv.reader(f))
+    head = [h.strip().upper() for h in rows[0][1:]]
+    for r in rows[1:]:
+        if not r or not r[0].strip():
+            continue
+        e = r[0].strip().upper()
+        for h, v in zip(head, r[1:]):
+            try:
+                out[f"{e}{h}"] = float(v)
+            except ValueError:
+                pass
+    return out
+
+
+def _split_swpt_key(k: str) -> tuple[str, int]:
+    """"1Y10Y" -> ("1Y", 10), "6M5Y" -> ("6M", 5)."""
+    import re
+    mt = re.fullmatch(r"(\d+[MY])(\d+)Y", k)
+    return mt.group(1), int(mt.group(2))
+
+
+def _krw_fwd_swap(cd: Curve, expiry: float, tenor: float) -> float:
+    """CD 커브 선도 스왑금리 (분기 지급 근사)."""
+    ts = expiry + np.arange(1, int(round(tenor * 4)) + 1) / 4.0
+    return float((cd.df(expiry) - cd.df(expiry + tenor)) / np.sum(0.25 * cd.df(ts)))
+
+
+def load_swaptions(path: Path = SWPT_SNAPSHOT, krw_curve: Curve | None = None) -> dict:
+    """통화 -> 스왑션 격자. USD: swaption_snapshot.json.
+    KRW: 데이터 폴더(LINEFEE_DATA_DIR 또는 data/)의 swaption_vol_KRW.csv가 있으면 그것(정규, bp), 없으면 스냅샷의
+    KOFR 로그정규 변동성 x CD 선도 스왑금리 (krw_curve가 있을 때)."""
+    out = {}
+    snap = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    g = _swpt_grid(snap.get("USD", {}))
+    if g:
+        out["USD"] = g | {"source": f"{path.name} ({snap.get('as_of', '?')})"}
+    if snap.get("KRW_lognormal") and krw_curve is not None:
+        pts = {}
+        for k, v in snap["KRW_lognormal"].items():
+            e, n = _split_swpt_key(k)
+            pts[k] = v / 100 * _krw_fwd_swap(krw_curve, expiry_years(e), float(n)) * 1e4
+        g = _swpt_grid(pts)
+        if g:
+            out["KRW"] = g | {"source": f"{path.name} ({snap.get('as_of', '?')}, KOFR %VOL x CD 선도)"}
+    d = Path(os.environ["LINEFEE_DATA_DIR"]) if os.environ.get("LINEFEE_DATA_DIR") else Path(__file__).resolve().parent.parent / "data"
+    krw = d / "swaption_vol_KRW.csv"
+    if krw.exists():
+        g = _swpt_grid(read_swpt_csv(krw))
+        if g:
+            out["KRW"] = g | {"source": krw.name}
+    return out
+
+
+def swaption_vol(m: "MarketData", ccy: str, expiry: float, tenor: float) -> float:
+    """ATM 정규 변동성 (소수). 만기·기간 방향 선형 보간, 격자 밖은 끝값."""
+    g = m.swpt.get(ccy)
+    if g is None:
+        raise ValueError(f"{ccy} 스왑션 변동성이 없습니다 (콜러블 계산 불가). "
+                         + ("블룸버그에서 스왑션 변동성을 받으세요 (fetch_swaptions)." if ccy == "USD"
+                            else "데이터 폴더에 swaption_vol_KRW.csv를 넣으세요."))
+    by_exp = np.array([np.interp(tenor, g["ten"], row) for row in g["vol"]])
+    return float(np.interp(expiry, g["exp"], by_exp))
 
 
 # ---------------------------------------------------------------------------
@@ -285,6 +441,7 @@ class MarketData:
     missing: list = field(default_factory=list)   # 스냅샷을 받을 때 값이 없던 티커 (화면 표시용)
     short_end: bool = True     # 1년 미만 상품(스왑포인트, 단기 OIS, CD)이 커브에 들어갔는지
     notes: list = field(default_factory=list)     # 읽을 때 대체한 값 등 화면 안내 (예: JPYKRW 호가 없음 -> 교차 환율)
+    swpt: dict = field(default_factory=dict)      # 통화 -> 스왑션 ATM 정규 변동성 격자 (load_swaptions, 콜러블 전용)
     _curve_cache: dict = field(default_factory=dict, repr=False)   # disc_for가 만든 담보 통화 변환 커브
 
     def disc_for(self, leg) -> Curve:
@@ -453,6 +610,7 @@ def load(path: Path = SNAPSHOT) -> MarketData:
         missing=list(snap.get("missing", [])),
         short_end=bool(snap.get("fx_pts_USD")),
         notes=notes,
+        swpt=load_swaptions(krw_curve=cd),
     )
 
 

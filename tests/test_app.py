@@ -309,6 +309,31 @@ def test_ccf_reference():
         cu["total"] - (cu["rate"] * cu["notional"] + cu["positive_mv"])) < 1)
 
 
+def test_callable_ui():
+    print("콜러블 (M31): 달러 SOFR 제로 콜러블 예금, BTB")
+    from linefee.market import SWPT_SNAPSHOT
+    if not SWPT_SNAPSHOT.exists():
+        print("  (건너뜀: 스왑션 변동성 파일 없음)")
+        return
+    at = new_app()
+    at.radio(key="product").set_value("USDOIS").run()
+    at.number_input(key="mat").set_value(10.0).run()
+    at.checkbox(key="call_on").check().run()
+    check("콜러블 화면 예외 없음", not at.exception)
+    check("콜러블은 CCP 헤지가 없다", "CCP" not in at.radio(key="irs_hedge").options)
+    at.radio(key="call_form").set_value("예금").run()
+    at.radio(key="call_kind").set_value("제로").run()
+    check("콜 반영 파 금리가 채워진다", 0.5 < at.session_state["irs_rate"] < 20)
+    at.selectbox(key="cl_name").set_value("기업 C").run()
+    at.selectbox(key="dl_name").set_value("딜러 B").run()
+    res = calc(at)
+    r = res["base"]
+    check("예금 고객은 신용·CVA 자본과 E/L이 없다",
+          not any(k.startswith(("KVA (고객", "E/L (고객")) for k in r.costs))
+    check("콜 확률을 보여준다", r.call is not None and 0 < r.call["prob"][-1] <= 1
+          and any("콜러블: 콜일" in c.value for c in at.caption))
+
+
 def test_validate_params():
     print("BankParams.problems (L-013)")
     check("기본값은 문제 없음", BankParams().problems() == [])
@@ -329,6 +354,7 @@ if __name__ == "__main__":
     test_validate_params()
     test_ccf_reference()
     test_product_roundtrip()
+    test_callable_ui()
     test_param_ranges()
     test_roles()
     test_admin_save_changes_general()

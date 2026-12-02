@@ -28,7 +28,8 @@ from _common import ROOT, local_dir, main_root, utf8_stdout  # noqa: E402
 sys.path.insert(0, str(ROOT))
 
 BASELINE = "golden_baseline.json"
-SNAPSHOTS = ["market_snapshot.json", "linefee/market_snapshot.json"]   # legacy(엔/원 검토), latest
+SNAPSHOTS = ["market_snapshot.json", "linefee/market_snapshot.json",   # legacy(엔/원 검토), latest
+             "linefee/swaption_snapshot.json"]                          # 스왑션 변동성 (콜러블, M32)
 REL_TOL, ABS_TOL = 1e-9, 1e-3     # 원 단위 값. 같은 코드·시드·스냅샷이면 비트 단위로 같아야 한다
 SEED, N_PATHS = 11, 5000          # BankParams 기본값과 같다. 여기서 명시해 기본값이 바뀌어도 고정
 
@@ -114,6 +115,25 @@ def golden_deals():
     def line_d(tr, m, cl, dl, fee):   # 딜러 담보 커브로 Par 헤지 (M24)
         return build_deal(tr, cl, dl, hedge=market_hedge(tr, m, dl), fee_location="client", fee=fee)
 
+    # 콜러블 (M31~M33, 2026-12-02): 쿠폰은 콜 반영 파 금리(% 소수 4자리 반올림)
+    from linefee.trade import CallSpec
+
+    def callable_trade(m, ccy, n, mat, first, kind, form, recv_fixed=True):
+        ffreq, dc = (4, "ACT/365") if ccy == "KRW" else (1, "ACT/360")
+        if kind == "zero":
+            ffreq = 1
+
+        def mk(r):
+            if form == "deposit":
+                return Trade([Leg(ccy, n, "pay", kind, r, ffreq, dc, True, "local")], mat, "IRS",
+                             call=CallSpec(first, 1, "bank"), form="deposit")
+            fx = Leg(ccy, n, "receive" if recv_fixed else "pay", kind, r, ffreq, dc, False, "local")
+            fl = Leg(ccy, n, "pay" if recv_fixed else "receive", "float", 0.0, 4 if ccy == "KRW" else 1, dc, False,
+                     "local")
+            return Trade([fx, fl], mat, "IRS", call=CallSpec(first, 1, "bank"))
+        par = next(l for l in market_hedge(mk(0.03), m).legs if l.kind in ("fixed", "zero")).rate
+        return mk(round(par, 6))
+
     return [
         ("CCS_JPYKRW_30Y_BTB_CLIENT10", "legacy",
          lambda m: build_deal(jpykrw(m), client_a, dealer_b, fee_location="client", fee=10.0)),
@@ -134,6 +154,16 @@ def golden_deals():
          lambda m: build_deal(irs(m, "KRW", 1e11, 5.0, 4, "ACT/365"), corp_cl, dealer_krw, fee_location="client", fee=5.0)),
         ("IRS_KRW_5Y_LINE_KRWCSA", "latest",
          lambda m: line_d(irs(m, "KRW", 1e11, 5.0, 4, "ACT/365"), m, corp_cl, dealer_krw, 5.0)),
+        ("CALL_USD_10Y_NC1_SWAP_BTB", "latest",
+         lambda m: build_deal(callable_trade(m, "USD", 1e8, 10.0, 1.0, "fixed", "swap"), corp_cl, dealer_im, fee=10.0)),
+        ("CALL_USD_30Y_NC1_ZERO_DEPOSIT_LINE", "latest",
+         lambda m: line_d(callable_trade(m, "USD", 1e8, 30.0, 1.0, "zero", "deposit"), m, corp_cl, dealer_im, 10.0)),
+        ("CALL_KRW_10Y_NC2_ZERO_SWAP_LINE", "latest",
+         lambda m: line_d(callable_trade(m, "KRW", 1e11, 10.0, 2.0, "zero", "swap", recv_fixed=False), m, corp_cl,
+                          dealer_krw, 10.0)),
+        ("CALL_KRW_5Y_NC1_DEPOSIT_BTB", "latest",
+         lambda m: build_deal(callable_trade(m, "KRW", 1e11, 5.0, 1.0, "fixed", "deposit"), corp_cl, dealer_krw,
+                              fee=5.0)),
     ]
 
 

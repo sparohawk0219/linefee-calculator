@@ -38,6 +38,9 @@ Python 3.10 이상.
 | `linefee/market_snapshot.json` | 최신. 앱의 기본 시장 | 블룸버그 터미널이 켜진 PC에서 `python -m linefee.market` (현재값과 과거 5년 주간 변동성·상관을 받아 덮어쓴다) |
 | `market_snapshot.json` (루트) | 회귀 기준. 날짜 고정(엔/원 검토 시점), KRW·JPY만 | 새로 받을 수 없다. 기존 작업 PC의 파일을 복사한다 |
 
+콜러블(M31~M33)은 스왑션 ATM 정규 변동성이 필요하다. 블룸버그 받기 때 USD SOFR 격자를 `linefee/swaption_snapshot.json`에 따로 저장한다(`python -c "from linefee.market import fetch_swaptions; fetch_swaptions()"`로 이것만 받을 수도 있다). 원화는 KRW ND KOFR 스왑션 로그정규 변동성(KWNV)을 같은 파일에 받아 CD 선도 스왑금리로 정규 변동성으로 바꾼다.
+다른 원화 표를 쓰려면 데이터 폴더에 `swaption_vol_KRW.csv`(첫 줄 `expiry,1Y,2Y,...`, 다음 줄부터 `1Y,값,...`, 정규 bp)를 두면 그것을 우선한다.
+
 호가 기준일(`as_of`)은 영업일이어야 한다. 주말·공휴일 기준일의 스냅샷은 읽을 때 오류를 낸다.
 
 ## 테스트
@@ -58,6 +61,7 @@ Python 3.10 이상.
     python -m tests.test_curves           # 커브 재평가
     python -m tests.regression_jpykrw     # 엔/원 회귀
     python -m tests.test_engine_kappa     # 금리 평균회귀 엔진
+    python -m tests.test_callable         # 콜러블 스왑·예금 (스왑션 변동성 파일 필요)
     python -m tests.verify_methodology    # 방법론 13장 검증 (수 분)
     python main.py                        # 구버전 엔/원 계산 (루트 스냅샷)
 

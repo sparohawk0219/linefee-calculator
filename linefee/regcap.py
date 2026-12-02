@@ -9,7 +9,7 @@ import numpy as np
 from simm import PARAMS, VERTICES, vertex_pv01
 
 from .market import MarketData
-from .trade import CSA, BankParams, Counterparty, Trade
+from .trade import CSA, BankParams, Counterparty, Trade, fixed_amounts
 
 FX_SF = 0.04   # SA-CCR 환율 감독요인
 IR_SF = 0.005  # SA-CCR 금리 감독요인
@@ -164,8 +164,8 @@ def _flows_for_simm(leg, trade: Trade, t: float, m: MarketData) -> tuple[np.ndar
         return np.array([]), np.array([])
     p_i, s_i, accr = pay[live], start[live], accr_all[live]
     tau = p_i - t
-    if leg.kind == "fixed":
-        return tau, leg.notional * leg.rate * accr
+    if leg.kind != "float":
+        return tau, fixed_amounts(leg, accr_all)[live]
     proj = m.proj[leg.ccy]
     amt = leg.notional * leg.rate * accr
     first_fix = proj.df(s_i[0]) / proj.df(p_i[0]) - 1 if s_i[0] <= t + 1e-9 else 0.0
