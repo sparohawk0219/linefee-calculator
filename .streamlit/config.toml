@@ -1,9 +1,25 @@
 [theme]
 base = "light"
 primaryColor = "#2a78d6"
-backgroundColor = "#fcfcfb"
-secondaryBackgroundColor = "#f2f1ee"
-textColor = "#0b0b0b"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f5f6f8"
+textColor = "#1d2026"
+borderColor = "#e3e5e8"
+showWidgetBorder = true
+baseRadius = "0.5rem"
+baseFontSize = 14
+font = "Pretendard Variable:https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css, 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif"
+headingFontWeights = [700, 650, 650, 600, 600, 600]
+metricValueFontSize = "1.45rem"
+metricValueFontWeight = 650
+dataframeHeaderBackgroundColor = "#f5f6f8"
+
+[theme.sidebar]
+backgroundColor = "#f5f6f8"
+secondaryBackgroundColor = "#ffffff"
+
+[client]
+toolbarMode = "minimal"
 
 [server]
 headless = true

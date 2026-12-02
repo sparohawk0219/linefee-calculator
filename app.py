@@ -63,7 +63,7 @@ CCYS = ["KRW", "USD", "JPY"]
 UNIT = {"KRW": (1e8, "억원"), "JPY": (1e8, "억엔"), "USD": (1e6, "백만달러")}
 CCP_NAME, CCP_RW = "CCP (KRX·LCH)", 0.02   # 원화 IRS·달러 OIS의 CCP 헤지 상대 (적격 CCP, 거래 익스포저 위험가중치 2%). BTB·딜러 라인은 IRS_HEDGES에서 고른다
 SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100"]   # 범주색 1~4번 (고정 순서)
-BTB, LINE, DIRECT = "BTB (헤지도 같은 오프마켓, 라인피 제외)", "딜러 라인 (Par 헤지)", "직접 입력 (BTB 헤지 조건)"
+BTB, LINE, DIRECT = "BTB (같은 조건)", "딜러 라인 (Par)", "직접 입력"
 HEDGE_MODES = {BTB: "btb", LINE: "line", DIRECT: "direct"}
 IRS_HEDGES = {"CCP": "ccp", "BTB (딜러)": "btb", "딜러 라인 (Par)": "line"}   # 원화 IRS·달러 OIS 헤지 상대
 CALL_HEDGES = {"BTB (딜러)": "btb", "딜러 라인 (Par)": "line"}   # 콜러블은 청산 불가 (M31)
@@ -343,40 +343,47 @@ _keep.update({_k: _v for _k, _v in st.session_state.items() if _k.startswith(_KE
 # ---------------------------------------------------------------------------
 # 입력 위젯
 # ---------------------------------------------------------------------------
-def leg_inputs(prefix: str, title: str, direction: str, product: str) -> Leg:
+def section(n: int, title: str, note: str = ""):
+    """입력 카드의 머리글: 번호 원 + 제목 + 작은 설명."""
+    st.markdown(f"<div class='sec'><span class='num'>{n}</span>{title}"
+                + (f"<span class='note'>{note}</span>" if note else "") + "</div>", unsafe_allow_html=True)
+
+
+def leg_inputs(prefix: str, title: str, note: str, direction: str, product: str) -> Leg:
+    """다리 하나를 두 줄로: (통화, 명목, 금리 형태) / (금리, 지급 횟수, 일수 계산, 원금 교환)."""
     ss = st.session_state
-    st.markdown(f"**{title}**")
-    ccy = st.selectbox("통화", CCYS, key=prefix + "ccy",
-                       on_change=clear_counterparties if prefix in ("cr_", "cp_") else None)
+    st.markdown(f"<div class='leg'>{title}<span>{note}</span></div>", unsafe_allow_html=True)
+    c = st.columns([1, 1.5, 1.5])
+    ccy = c[0].selectbox("통화", CCYS, key=prefix + "ccy",
+                         on_change=clear_counterparties if prefix in ("cr_", "cp_") else None)
     unit, label = UNIT[ccy]
-    amt = st.number_input(f"명목 ({label})", key=prefix + "amt", min_value=0.0, step=10.0, format="%.2f")
-    who = "고객" if prefix in ("cr_", "cp_") else "헤지 딜러"
-    st.caption(f"= {money_ko(amt * unit, ccy)} ({who + '이 은행에 지급' if direction == 'receive' else '은행이 ' + who + '에게 지급'})")
+    amt = c[1].number_input(f"명목 ({label})", key=prefix + "amt", min_value=0.0, step=10.0, format="%.2f")
+    c[1].caption(f"= {money_ko(amt * unit, ccy)}")
     if product == "FXFWD":
         return Leg(ccy, amt * unit, direction, rate=0.0, final_exchange=True)
     kinds = ["fixed"] if ccy == "KRW" else ["fixed", "float"]
     if ss.get(prefix + "kind") not in kinds:
         ss[prefix + "kind"] = "fixed"
-    kind = st.radio("금리 형태", kinds, key=prefix + "kind", horizontal=True,
-                    format_func=lambda k: "고정" if k == "fixed" else ("SOFR" if ccy == "USD" else "TONA") + " 변동")
+    kind = c[2].radio("금리 형태", kinds, key=prefix + "kind", horizontal=True,
+                      format_func=lambda k: "고정" if k == "fixed" else ("SOFR" if ccy == "USD" else "TONA") + " 변동")
+    d = st.columns([1.5, 1, 1, 1.2], vertical_alignment="bottom")
     if kind == "fixed":
-        rate = st.number_input("고정금리 (%)", key=prefix + "rate", step=0.01, format="%.4f") / 100
+        rate = d[0].number_input("고정금리 (%)", key=prefix + "rate", step=0.01, format="%.4f") / 100
     else:
-        rate = st.number_input("가산 스프레드 (bp)", key=prefix + "spread", step=1.0, format="%.2f") / 1e4
-    c1, c2 = st.columns(2)
-    freq = c1.selectbox("연 지급 횟수", [1, 2, 4], key=prefix + "freq")
-    dc = c2.selectbox("일수 계산", ["ACT/365", "ACT/360"], key=prefix + "dc")
-    fx_end = st.checkbox("만기 원금 교환", key=prefix + "fx_end")
+        rate = d[0].number_input("가산 스프레드 (bp)", key=prefix + "spread", step=1.0, format="%.2f") / 1e4
+    freq = d[1].selectbox("연 지급 횟수", [1, 2, 4], key=prefix + "freq")
+    dc = d[2].selectbox("일수 계산", ["ACT/365", "ACT/360"], key=prefix + "dc")
+    fx_end = d[3].checkbox("만기 원금 교환", key=prefix + "fx_end")
     return Leg(ccy, amt * unit, direction, kind, rate, freq, dc, fx_end)
 
 
 def irs_inputs(product: str) -> Trade:
     ccy, freq, dc, index = IRS_CONV[product]
     ss = st.session_state
-    st.caption(f"{PRODUCTS[product]}: 고정 vs {index}, 연 {freq}회 지급, {dc}, 원금 교환 없음, "
-               f"{ccy} 담보 커브로 평가 (CCP 청산 기준). 만기를 바꾸면 고정금리가 그 만기의 시장 파 금리로 다시 채워진다")
-    call_on = st.checkbox("콜러블 (은행이 콜 보유, 헤지 딜러가 최적 콜하면 같은 날 고객 거래도 콜)", key="call_on",
-                          on_change=set_irs_par)
+    st.caption(f"고정 vs {index} · 연 {freq}회 지급 · {dc} · 원금 교환 없음 · {ccy} 담보 커브 (CCP 청산 기준). "
+               "만기를 바꾸면 고정금리가 그 만기의 시장 파 금리로 다시 채워진다")
+    call_on = st.checkbox("콜러블 (은행이 콜 보유)", key="call_on", on_change=set_irs_par,
+                          help="헤지 딜러가 최적으로 콜하면 같은 날 고객 거래도 콜한다 (M31)")
     deposit = False
     if call_on:
         c = st.columns(4)
@@ -397,22 +404,20 @@ def irs_inputs(product: str) -> Trade:
         else:
             st.caption(f"콜 판단·옵션 가치: 1요인 Hull-White를 co-terminal ATM 스왑션 정규 변동성({m.swpt[ccy]['source']})에 "
                        "맞춰 딜러 최적 행사로 푼다. 노출은 기존 시뮬레이션 경로에서 콜되면 0")
-    a, b = st.columns(2)
+    if deposit:
+        st.caption("방향: 고객이 원금을 예금하고, 은행이 쿠폰과 원금을 지급")
+    else:
+        st.radio("방향", IRS_DIRS, key="irs_dir", horizontal=True)
+    a, b, c = st.columns(3, vertical_alignment="top")
     irs_amt = a.number_input(f"{'예금 원금' if deposit else '명목'} ({UNIT[ccy][1]})", key="irs_amt", min_value=0.0,
                              step=100.0, format="%.2f")
     a.caption(f"= {money_ko(irs_amt * UNIT[ccy][0], ccy)}")
-    if deposit:
-        b.markdown("**방향**: 고객이 예금, 은행이 쿠폰·원금 지급")
-    else:
-        irs_dir = b.radio("방향", IRS_DIRS, key="irs_dir")
-        b.caption("고객이 고정금리를 " + ("지급한다 (은행이 고정을 받는다)" if irs_dir == IRS_DIRS[0]
-                                       else "받는다 (은행이 고정을 낸다)"))
-    a.number_input("예금 금리 (%)" if deposit else ("제로 금리 (%)" if call_on and ss.get("call_kind") == "제로"
+    b.number_input("예금 금리 (%)" if deposit else ("제로 금리 (%)" if call_on and ss.get("call_kind") == "제로"
                                                     else "고정금리 (%)"), key="irs_rate", step=0.0001, format="%.4f",
                    help="만기·스프레드를 바꾸면 시장 파 금리(콜러블은 콜 반영 파 금리)로 다시 채운다. 라인피는 아래에서 따로 넣는다")
+    b.button("시장 파 금리로 채우기", on_click=set_irs_par, type="tertiary")
     if not deposit:
-        b.number_input(f"{index} 가산 스프레드 (bp)", key="irs_spread", step=1.0, format="%.2f", on_change=set_irs_par)
-    a.button("시장 파 금리로 채우기", on_click=set_irs_par)
+        c.number_input(f"{index} 가산 스프레드 (bp)", key="irs_spread", step=1.0, format="%.2f", on_change=set_irs_par)
     return make_irs(product)
 
 
@@ -420,9 +425,8 @@ def cp_pick(key: str, title: str, names: list, master: dict) -> Counterparty:
     """마스터에서 이름으로 상대방을 고른다. 등급·PD·위험가중치는 보여 주지 않는다 (관리자가 마스터에서 관리)."""
     name = st.selectbox(title, names, key=key, index=None, placeholder=f"{title} 선택 (필수)")
     if name is None:
-        st.warning(f"{title}: 아직 고르지 않았습니다. 이 거래에 맞게 직접 고른 뒤 계산하세요.")
         return None
-    st.caption(f"{title} = {name}. CSA: {master[name]['csa']}. 이 거래의 {title}이(가) 맞는지 확인하세요.")
+    st.caption(f"CSA: {master[name]['csa']}")
     flags = {"등급 갱신 필요": "옛 등급 체계(세분 전)라 가운데 등급의 PD로 임시 계산합니다. 거래 전 재평가 등급으로 바꾸세요.",
              "32조 구분 확인 필요": "공공기관 위험가중치 구분(별표3 32조)이 확인되지 않아 보수적으로 20%를 씁니다.",
              "외부등급 없음": "외부 신용등급이 없어 무등급 위험가중치를 씁니다.",
@@ -446,7 +450,7 @@ def line_chart(df: pd.DataFrame, y_title: str, stacked: bool = False) -> alt.Cha
                       legend=alt.Legend(orient="top", title=None))
     base = alt.Chart(df).encode(x=alt.X("년:Q", title="경과 기간 (년)"))
     if stacked:
-        marks = base.mark_area(stroke="#fcfcfb", strokeWidth=2).encode(
+        marks = base.mark_area(stroke="#ffffff", strokeWidth=2).encode(
             y=alt.Y("값:Q", title=y_title, stack="zero"), color=color, order=alt.Order("순서:Q"))
     else:
         marks = base.mark_line(strokeWidth=2).encode(y=alt.Y("값:Q", title=y_title), color=color)
@@ -467,12 +471,62 @@ def profile_df(times, series: dict) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def waterfall_chart(wf: list, UL: str, conv) -> alt.Chart:
+    """손익 단계 (가로 폭포). 합계 막대는 0에서, 차감 막대는 직전 합계에서 시작한다. 값 라벨은 막대 끝."""
+    rows, level = [], 0.0
+    for i, (name, v, kind) in enumerate(wf):
+        a, b = (0.0, v) if kind == "합계" else (level, level + v)
+        level = b
+        rows.append({"항목": name.removeprefix("(-) ").removeprefix("= "), "시작": a / OKU, "끝": b / OKU,
+                     "값": v / OKU, UL: conv(v), "구분": kind, "라벨": max(a, b) / OKU})
+    df = pd.DataFrame(rows)
+    lo, hi = min(0.0, df[["시작", "끝"]].min().min()), max(0.0, df[["시작", "끝"]].max().max())
+    pad = (hi - lo) * 0.18 or 1.0
+    y = alt.Y("항목:N", sort=None, title=None, axis=alt.Axis(labelLimit=280, ticks=False, domain=False, labelPadding=8))
+    x = alt.X("시작:Q", title=None, scale=alt.Scale(domain=[lo - pad * 0.15, hi + pad], nice=False),
+              axis=alt.Axis(gridColor="#eef0f3", domain=False, ticks=False, format=",.0f", labelFlush=True))
+    bars = alt.Chart(df).mark_bar(cornerRadius=3, height=18).encode(
+        y=y, x=x, x2="끝:Q",
+        color=alt.Color("구분:N", scale=alt.Scale(domain=["합계", "차감"], range=[SERIES[0], "#f2a07b"]), legend=None),
+        tooltip=[alt.Tooltip("항목:N"), alt.Tooltip("값:Q", title="억원", format="+,.2f"),
+                 alt.Tooltip(f"{UL}:Q", format="+,.2f")])
+    text = alt.Chart(df).mark_text(align="left", dx=6, fontSize=12, color="#3a3f47").encode(
+        y=y, x="라벨:Q", text=alt.Text("값:Q", format="+,.2f"))
+    zero = alt.Chart(pd.DataFrame({"x": [0.0]})).mark_rule(color="#9aa0a8").encode(x="x:Q")
+    return (bars + text + zero).properties(height=32 * len(df) + 10).configure_view(strokeWidth=0)
+
+
 # ---------------------------------------------------------------------------
 # 화면
 # ---------------------------------------------------------------------------
-st.title("라인피 계산기")
-st.caption("장외파생 1건 + 헤지의 E/L·FVA·MVA·KVA와 손익분기 수수료 (v1, 단독 기준). "
-           "방법론: docs/METHODOLOGY_v1.md")
+st.html("""<style>
+[data-testid="stMainBlockContainer"], .block-container {padding-top: 2.4rem; padding-bottom: 4rem; max-width: 1760px;}
+[data-testid="stMain"] [data-testid="stVerticalBlock"] {gap: .7rem;}
+.app-title {font-size: 1.6rem; font-weight: 700; letter-spacing: -.01em; line-height: 1.3; margin-bottom: .9rem;}
+.app-title span {font-size: .88rem; font-weight: 400; color: #6b7280; margin-left: .7rem; letter-spacing: 0;}
+.sec {display: flex; align-items: center; gap: .55rem; font-weight: 650; font-size: 1.04rem; margin-bottom: .45rem;}
+.sec .num {display: inline-flex; align-items: center; justify-content: center; width: 1.4rem; height: 1.4rem;
+           border-radius: 50%; background: #2a78d6; color: #fff; font-size: .78rem; font-weight: 700;}
+.sec .note, .res-head span, .blk span {font-weight: 400; font-size: .85rem; color: #6b7280; margin-left: .5rem;}
+.leg {font-weight: 600; font-size: .93rem; padding-top: .7rem; margin-top: .2rem; border-top: 1px solid #eceef1;}
+.leg span {font-weight: 400; color: #6b7280; margin-left: .45rem; font-size: .85rem;}
+.res-head {font-weight: 700; font-size: 1.1rem;}
+.blk {font-weight: 650; font-size: .98rem; margin-top: .4rem;}
+.empty-msg {color: #5b6270; padding: 1.6rem 0 1rem; line-height: 1.7;}
+.fixed-field .lbl {font-size: .875rem; margin-bottom: .3rem;}
+.fixed-field .val {border: 1px solid #e3e5e8; border-radius: .5rem; padding: .45rem .75rem; background: #f6f7f9;}
+[data-testid="stMetricLabel"] p {color: #5b6270; font-size: .84rem;}
+.st-key-hero_top [data-testid="stMetricValue"] {font-size: 1.9rem; font-weight: 700;}
+.st-key-hero_top [data-testid="stColumn"]:first-child [data-testid="stMetricValue"] {color: #1d5fae;}
+.st-key-hero [data-testid="stMetricDelta"] {font-size: .8rem;}
+@media (min-width: 1100px) {
+  [data-testid="stColumn"]:has(.st-key-res_pane) {align-self: stretch;}
+  .st-key-res_pane {position: sticky; top: 3.6rem; max-height: calc(100vh - 4.4rem); overflow-y: auto;
+                    overflow-x: hidden; padding-right: .35rem; scrollbar-width: thin;}
+}
+</style>""")
+st.markdown("<div class='app-title'>라인피 계산기<span>장외파생 1건 + 헤지의 E/L·FVA·MVA·KVA와 손익분기 라인피 "
+            "(v1, 단독 기준) · 방법론 docs/METHODOLOGY_v1.md</span></div>", unsafe_allow_html=True)
 
 ss = st.session_state
 admin = ss.get("role") == "admin"
@@ -766,135 +820,16 @@ for _k in ("cl_name", "dl_name"):
         ss[_k] = None
 if _unmatched:
     ss["_preset_unmatched"] = _unmatched
-if ss.get("_preset_unmatched"):
-    st.info("예시의 상대방(" + ", ".join(ss["_preset_unmatched"]) + ")은 가명이라 저장된 마스터에 없습니다. "
-            "'2. 상대방'에서 이 거래의 고객과 헤지 딜러를 직접 고르세요.")
 if bad_rows:
     st.warning("거래상대방 마스터에서 읽지 못한 행이 있습니다: " + "; ".join(bad_rows))
-
-st.selectbox("예시 불러오기", PRESETS, key="preset", on_change=load_preset)
-if "_preset_msg" in ss:
-    st.warning(ss.pop("_preset_msg"))
-
-st.subheader("1. 고객 거래 (은행 기준)")
-c1, c2 = st.columns([1, 3])
-product = c1.radio("상품", list(PRODUCTS), key="product", format_func=PRODUCTS.get, on_change=on_product_change)
-mat = c1.number_input("만기 (년)", key="mat", min_value=0.25, max_value=30.0, step=0.25, on_change=on_mat_change,
-                      help="시작일(T+2, 원화 IRS T+1) + 만기. 30년 초과는 커브 자료가 없어 막는다")
-is_irs = product in IRS_CONV
-with c2:
-    if is_irs:
-        client_trade = irs_inputs(product)
-    else:
-        a, b = st.columns(2)
-        with a:
-            leg_r = leg_inputs("cr_", "은행 수취 다리 (고객이 지급)", "receive", product)
-        with b:
-            leg_p = leg_inputs("cp_", "은행 지급 다리 (고객이 수취)", "pay", product)
-        client_trade = Trade([leg_r, leg_p], mat, product)
-if product == "CCS" and leg_r.ccy != leg_p.ccy and all(l.ccy in m.spot for l in (leg_r, leg_p)) \
-        and leg_r.notional > 0 and leg_p.notional > 0:
-    implied = (leg_r.notional * m.spot_quote[leg_r.ccy]) / (leg_p.notional * m.spot_quote[leg_p.ccy]) - 1
-    if abs(implied) > 0.005:
-        st.warning(f"두 다리 명목의 원화 환산액이 {implied:+.1%} 다릅니다 (현물환율 기준). "
-                   "거래일 원금 교환 차액은 현물 결제로 보고 계산에서 제외합니다.")
-
-st.subheader("2. 상대방")
-cl_names = [n for n, r in master.items() if not store.is_dealer(r)]
-if not cl_names:
-    st.error("거래상대방 마스터에 고객이 없습니다. 관리자에게 마스터 등록을 요청하세요.")
-    st.stop()
-if ss.get("cl_name") not in cl_names:
-    ss["cl_name"] = None
-a, b = st.columns(2)
-with a:
-    client = cp_pick("cl_name", "고객", cl_names, master)
-with b:
-    _hedges = CALL_HEDGES if (is_irs and client_trade.call is not None) else IRS_HEDGES
-    if is_irs and st.session_state.get("irs_hedge") not in _hedges:
-        st.session_state["irs_hedge"] = list(_hedges)[0]
-    irs_hedge = st.radio("헤지 상대", list(_hedges), key="irs_hedge", horizontal=True,
-                         help="CCP: 청산 Par 헤지. BTB: 딜러와 고객 거래와 같은 조건(비표준 일정·오프마켓 등 청산 불가 거래). "
-                              "딜러 라인: 딜러와 양자 Par 헤지") if is_irs else None
-    if is_irs and IRS_HEDGES[irs_hedge] == "ccp":
-        st.markdown("**헤지: CCP**")
-        st.caption(f"{CCP_NAME}. VM {IRS_CONV[product][0]} 현금 일일 정산, IM 은행 일방 납부(5영업일 99% VaR 근사), "
-                   "SA-CCR MPOR 10영업일(별표3 296.사)")
-        dealer = Counterparty(CCP_NAME, CCP_RW, 0.0, 0.0, 0.6,
-                              CSA(vm=True, im=False, reg_mpor_days=CCP_REG_MPOR_DAYS, ccy=IRS_CONV[product][0], ccp=True),
-                              interbank=True)
-    else:
-        dl_names = [n for n, r in master.items() if store.is_dealer(r)]
-        if not dl_names:
-            st.error("거래상대방 마스터에 헤지 딜러(딜러 라인)가 없습니다. 관리자에게 마스터 등록을 요청하세요.")
-            st.stop()
-        if ss.get("dl_name") not in dl_names:
-            ss["dl_name"] = None
-        dealer = cp_pick("dl_name", "헤지 딜러", dl_names, master)
-        if dealer is not None and dealer.csa.vm:   # VM 담보 통화는 마스터(ISDA CSA 적격담보) 기준
-            st.caption(f"VM 담보 통화: {dealer.csa.ccy} 현금 (헤지 다리 할인 커브와 FVA 조달 스프레드에 쓴다"
-                       + (". KRW 담보는 CD(원화 IRS) 커브로 할인" if dealer.csa.ccy == "KRW" else "") + ")")
-
-st.subheader("3. 헤지와 수수료")
-if is_irs:
-    hedge_kind = {**IRS_HEDGES, **CALL_HEDGES}[irs_hedge]
-    st.caption({"ccp": "헤지는 CCP 청산 Par 거래. 계산 시 미러 거래의 고정금리를 조정해 거래일 가치 0으로 만든다.",
-                "btb": "헤지는 고객 거래와 같은 조건(라인피 제외)의 딜러 양자 거래. 넘어온 오프마켓만큼 거래일에 VM 지급.",
-                "line": "헤지는 딜러와 양자 Par 거래. 계산 시 미러 거래의 고정금리를 조정해 거래일 가치 0으로 만든다."}
-               [hedge_kind])
-else:
-    h_mode = st.radio("헤지 거래", list(HEDGE_MODES), key="h_mode", horizontal=True,
-                      on_change=lambda: mirror_to_hedge() if st.session_state["h_mode"] == DIRECT else None,
-                      help="BTB: 헤지가 고객 거래와 같은 조건(넘어온 오프마켓 포함, 라인피 제외). 오프마켓만큼 거래일에 VM 지급. "
-                           "딜러 라인: 딜러와 Par(거래일 가치 0)로 포지션만 막음. 직접 입력: BTB 헤지의 실제 조건")
-    hedge_kind = HEDGE_MODES[h_mode]
-is_fx = product == "FXFWD"
-hedge_trade = None
-if hedge_kind == "direct":
-    st.caption("헤지 딜러와의 실제 조건. 고객 거래와 다른 금리·명목의 차이가 곧 라인피가 된다.")
-    st.button("고객 거래의 미러로 다시 채우기", on_click=mirror_to_hedge)
-    a, b = st.columns(2)
-    with a:
-        h_r = leg_inputs("hr_", "은행 수취 다리 (딜러가 지급)", "receive", product)
-    with b:
-        h_p = leg_inputs("hp_", "은행 지급 다리 (딜러가 수취)", "pay", product)
-    hedge_trade = Trade([h_r, h_p], mat, product)
-elif hedge_kind == "line":
-    st.caption("헤지는 계산 시 은행 지급 다리 금리(FX 선도는 KRW 금액)를 조정해 거래일 가치 0으로 만든다. "
-               "고객 거래는 라인피만큼만 오프마켓이라는 전제다.")
-
-RUN_C, RUN_H = ("고객 선도환율 마진", "헤지 선도환율 마진") if is_fx else ("고객 다리 running", "헤지 다리 running")
-fee_opts = {"btb": [RUN_C, RUN_H, "upfront"], "line": [RUN_C], "ccp": [RUN_C],
-            "direct": [RUN_C, RUN_H]}[hedge_kind]
-if client_trade.call is not None:   # 콜러블: 고객 다리 running만 (콜되면 라인피도 멈춘다)
-    fee_opts = [RUN_C]
-c1, c2, c3 = st.columns(3)
-if st.session_state.get("fee_loc") not in fee_opts:
-    st.session_state["fee_loc"] = fee_opts[0]
-fee_loc = c1.radio("손익분기 조정 다리" if hedge_kind == "direct" else "라인피 받는 방법", fee_opts, key="fee_loc",
-                   help="고객 다리: 고객 조건에 가산(무담보 익스포저 증가). 헤지 다리: 딜러 조건에서 차감(낼 VM 감소)")
-fee_in = 0.0
-if hedge_kind != "direct" and fee_loc != "upfront":
-    if is_fx:
-        qu_in = fx_quote_unit(client_trade)
-        fee_in = c2.number_input(f"라인피 (선도환율 마진, 원/{'100엔' if qu_in == 100 else '외화 1단위'})",
-                                 key="fee_fx", step=0.1, format="%.2f") / qu_in
-    else:
-        fee_in = c2.number_input("라인피 (연 bp, 해당 다리 명목 기준)", key="fee_bp", step=1.0)
-upfront = 0.0
-if hedge_kind in ("btb", "direct"):
-    upfront = c3.number_input("upfront 수취 (억원, 음수 = 지급)", key="upfront_oku", step=1.0,
-                              help="BTB에서 거래일에 현금으로 주고받는 수수료")
-
-loc_key = {RUN_C: "client", RUN_H: "hedge", "upfront": "upfront"}[fee_loc]
 
 
 def validate() -> list[str]:
     errs = params.problems()
     if client is None:
-        errs.append("고객을 고르지 않았습니다. '2. 상대방'에서 거래의 고객을 고르세요")
+        errs.append("고객을 고르지 않았습니다. '2. 상대방과 헤지'에서 거래의 고객을 고르세요")
     if dealer is None:
-        errs.append("헤지 딜러를 고르지 않았습니다. '2. 상대방'에서 거래의 헤지 딜러를 고르세요")
+        errs.append("헤지 딜러를 고르지 않았습니다. '2. 상대방과 헤지'에서 거래의 헤지 딜러를 고르세요")
     for who, cp in (("고객", client), ("헤지 딜러", dealer)):
         if cp is not None and untradable(cp):
             errs.append(f"{who} 거래불가: 부도 등급(PD 100%) 상대방 ({cp.name}). 계산하지 않습니다 (DECISIONS M25)")
@@ -940,12 +875,6 @@ def size_warnings(trades: list, fee_bp_in: float) -> list[str]:
     return list(dict.fromkeys(out))
 
 
-# 시장가 대비 차이 (라인피 전). 딜러 라인·CCP는 고객 거래가 라인피만큼만 오프마켓이라는 전제
-QU = fx_quote_unit(client_trade) if is_fx else 1
-GAP_UNIT = ("원/100엔" if QU == 100 else "원/외화 1단위") if is_fx else "bp"
-for _w in size_warnings([client_trade] + ([hedge_trade] if hedge_trade else []),
-                        fee_in if (hedge_kind != "direct" and not is_fx and fee_loc != "upfront") else 0.0):
-    st.warning(_w)
 def _callable_gap(trade: Trade) -> tuple[float, float]:
     """콜러블 고객 거래의 (시장가 대비 차이, 콜 반영 가치). 계산이 무거워 입력이 같으면 다시 쓰지 않는다."""
     key = repr((trade, m.source, m.as_of))
@@ -957,26 +886,6 @@ def _callable_gap(trade: Trade) -> tuple[float, float]:
     return cache[key]
 
 
-if not validate():
-    gap = (_callable_gap(client_trade)[0] if client_trade.call is not None else market_gap(client_trade, m)) \
-        * (QU if is_fx else 1e4)
-    gap_txt_now = f"{gap:+,.2f}{'원' if is_fx else 'bp'}"
-    if hedge_kind in ("line", "ccp"):
-        tol = 0.05 if is_fx else 0.1
-        if abs(gap) > tol:
-            st.warning(f"라인피를 넣기 전 고객 조건이 시장가와 {gap_txt_now} 다릅니다 (양수 = 은행 유리, {GAP_UNIT}). "
-                       "이 차이도 첫날 이익(라인피)에 더해집니다. 의도한 게 아니면 시장가로 맞추세요"
-                       + ("" if is_irs else ". 넘어온 오프마켓이 있는 거래라면 BTB를 선택하세요") + ".")
-            st.button("고객 조건을 시장가로", on_click=set_irs_par if is_irs else set_client_par)
-        else:
-            st.caption(f"고객 조건(라인피 전)은 시장가입니다 (차이 {gap_txt_now}).")
-    elif hedge_kind == "btb":
-        _v_off = (_callable_gap(client_trade)[1] if client_trade.call is not None
-                  else trade_value_today(client_trade, m))
-        st.caption(f"넘어온 오프마켓 (라인피 전, 은행 기준): {_v_off / OKU:+,.1f}억 "
-                   f"= 고객 다리 {gap_txt_now}")
-
-
 def input_signature() -> str:
     """결과가 지금 입력으로 계산한 것인지 확인하는 서명."""
     snap = SNAPSHOT.stat().st_mtime if SNAPSHOT.exists() else 0.0   # 블룸버그에서 새로 받으면 바뀐다
@@ -984,50 +893,197 @@ def input_signature() -> str:
                  loc_key, fee_in, upfront, params))
 
 
-st.caption("계산할 상대방: 고객 " + (client.name if client else "(고르지 않음)") + ", 헤지 "
-           + (dealer.name if dealer else "(고르지 않음)") + ". 거래와 맞는지 확인하고 계산하세요.")
-if st.button("계산", type="primary"):
-    errs = validate()
-    if errs:
-        st.error(" / ".join(errs))
-    else:
-        sig = input_signature()
-        hedge_used = market_hedge(client_trade, m, dealer, params) if hedge_kind in ("line", "ccp") else hedge_trade
-        if hedge_used is None and client_trade.form == "deposit":   # 예금 BTB: 같은 쿠폰의 콜러블 스왑 (딜러 콜 보유)
-            hedge_used = cl.deposit_hedge(client_trade)
-        deal = build_deal(client_trade, client, dealer, hedge=hedge_used, fee_location=loc_key,
-                          fee=fee_in, upfront_krw=upfront * OKU)
-        with st.spinner("시뮬레이션 중"):
-            base = run(deal, m, params)
-            be = breakeven(deal, m, params, base=base)
-            # BTB에서 upfront만으로 받을 때의 손익분기: running 라인피 없는 같은 구조의 비용
-            zero = None
-            if hedge_kind == "btb" and loc_key != "upfront":
-                zero = run(build_deal(client_trade, client, dealer, fee_location="upfront"), m, params)
-            # upfront 방식에서 running으로 대신 받는다면: upfront 0, 고객 다리 라인피 0에서 손익분기
-            be_running = None
-            if loc_key == "upfront":
-                be_running = breakeven(build_deal(client_trade, client, dealer, hedge=hedge_used,
-                                                  fee_location="client", fee=0.0), m, params)
-        # 여신환산율 참고 표시 (L-088): 로컬 표가 있을 때만
-        _tbl = ccf.load_table()
-        ccf_use = (ccf.usage(_tbl, client_trade.product, client_trade.maturity, ccf.notional_krw(client_trade, m.spot),
-                             base.v0_client) if _tbl else None)
-        # 사후 검증용 기록 (L-092). 실패해도 계산은 막지 않는다
-        store.log_calculation(store.calc_record(
-            deal, base, be, params, dict(market_src=st.session_state["market_src"], as_of=m.as_of, hedge_kind=hedge_kind,
-                                         fee_location=loc_key, fee=fee_delta(client_trade, fee_in), upfront_krw=upfront * OKU)))
-        st.session_state["result"] = dict(deal=deal, base=base, be=be, zero=zero, be_running=be_running,
-                                          hedge_kind=hedge_kind, loc=loc_key, fee=fee_delta(client_trade, fee_in),
-                                          upfront=upfront * OKU, unit_pv=fee_unit_pv(deal, m), is_fx=is_fx,
-                                          qu=QU, client_no_fee=client_trade, params=params, sig=sig, product_key=product,
-                                          ccf=ccf_use, bank=bank_el(deal, m, base))
+# 왼쪽: 입력, 오른쪽: 결과 (넓은 화면에서는 결과가 스크롤을 따라온다)
+left, right = st.columns([10, 11], gap="large")
+
+with left:
+    st.selectbox("예시 불러오기", PRESETS, key="preset", on_change=load_preset)
+    if "_preset_msg" in ss:
+        st.warning(ss.pop("_preset_msg"))
+    if ss.get("_preset_unmatched"):
+        st.info("예시의 상대방(" + ", ".join(ss["_preset_unmatched"]) + ")은 가명이라 저장된 마스터에 없습니다. "
+                "'2. 상대방과 헤지'에서 이 거래의 고객과 헤지 딜러를 직접 고르세요.")
+
+    # ---- 1. 고객 거래 ----
+    with st.container(border=True):
+        section(1, "고객 거래", "은행 기준")
+        c1, c2 = st.columns([3, 1])
+        product = c1.radio("상품", list(PRODUCTS), key="product", format_func=PRODUCTS.get, horizontal=True,
+                           on_change=on_product_change)
+        mat = c2.number_input("만기 (년)", key="mat", min_value=0.25, max_value=30.0, step=0.25, on_change=on_mat_change,
+                              help="시작일(T+2, 원화 IRS T+1) + 만기. 30년 초과는 커브 자료가 없어 막는다")
+        is_irs = product in IRS_CONV
+        if is_irs:
+            client_trade = irs_inputs(product)
+        else:
+            leg_r = leg_inputs("cr_", "은행 수취 다리", "고객이 지급", "receive", product)
+            leg_p = leg_inputs("cp_", "은행 지급 다리", "고객이 수취", "pay", product)
+            client_trade = Trade([leg_r, leg_p], mat, product)
+        if product == "CCS" and leg_r.ccy != leg_p.ccy and all(l.ccy in m.spot for l in (leg_r, leg_p)) \
+                and leg_r.notional > 0 and leg_p.notional > 0:
+            implied = (leg_r.notional * m.spot_quote[leg_r.ccy]) / (leg_p.notional * m.spot_quote[leg_p.ccy]) - 1
+            if abs(implied) > 0.005:
+                st.warning(f"두 다리 명목의 원화 환산액이 {implied:+.1%} 다릅니다 (현물환율 기준). "
+                           "거래일 원금 교환 차액은 현물 결제로 보고 계산에서 제외합니다.")
+
+    # ---- 2. 상대방과 헤지 ----
+    with st.container(border=True):
+        section(2, "상대방과 헤지")
+        cl_names = [n for n, r in master.items() if not store.is_dealer(r)]
+        if not cl_names:
+            st.error("거래상대방 마스터에 고객이 없습니다. 관리자에게 마스터 등록을 요청하세요.")
+            st.stop()
+        if ss.get("cl_name") not in cl_names:
+            ss["cl_name"] = None
+        if is_irs:
+            _hedges = CALL_HEDGES if client_trade.call is not None else IRS_HEDGES
+            if st.session_state.get("irs_hedge") not in _hedges:
+                st.session_state["irs_hedge"] = list(_hedges)[0]
+            irs_hedge = st.radio("헤지 상대", list(_hedges), key="irs_hedge", horizontal=True,
+                                 help="CCP: 청산 Par 헤지. BTB: 딜러와 고객 거래와 같은 조건(비표준 일정·오프마켓 등 청산 불가 거래). "
+                                      "딜러 라인: 딜러와 양자 Par 헤지")
+            hedge_kind = {**IRS_HEDGES, **CALL_HEDGES}[irs_hedge]
+        else:
+            h_mode = st.radio("헤지 거래", list(HEDGE_MODES), key="h_mode", horizontal=True,
+                              on_change=lambda: mirror_to_hedge() if st.session_state["h_mode"] == DIRECT else None,
+                              help="BTB: 헤지가 고객 거래와 같은 조건(넘어온 오프마켓 포함, 라인피 제외). 오프마켓만큼 거래일에 VM 지급. "
+                                   "딜러 라인: 딜러와 Par(거래일 가치 0)로 포지션만 막음. 직접 입력: BTB 헤지의 실제 조건")
+            hedge_kind = HEDGE_MODES[h_mode]
+        a, b = st.columns(2)
+        with a:
+            client = cp_pick("cl_name", "고객", cl_names, master)
+        with b:
+            if hedge_kind == "ccp":
+                st.markdown(f"<div class='fixed-field'><div class='lbl'>헤지 상대</div><div class='val'>{CCP_NAME}</div></div>",
+                            unsafe_allow_html=True)
+                st.caption(f"VM {IRS_CONV[product][0]} 현금 일일 정산, IM 은행 일방 납부(5영업일 99% VaR 근사), "
+                           "SA-CCR MPOR 10영업일(별표3 296.사)")
+                dealer = Counterparty(CCP_NAME, CCP_RW, 0.0, 0.0, 0.6,
+                                      CSA(vm=True, im=False, reg_mpor_days=CCP_REG_MPOR_DAYS, ccy=IRS_CONV[product][0],
+                                          ccp=True), interbank=True)
+            else:
+                dl_names = [n for n, r in master.items() if store.is_dealer(r)]
+                if not dl_names:
+                    st.error("거래상대방 마스터에 헤지 딜러(딜러 라인)가 없습니다. 관리자에게 마스터 등록을 요청하세요.")
+                    st.stop()
+                if ss.get("dl_name") not in dl_names:
+                    ss["dl_name"] = None
+                dealer = cp_pick("dl_name", "헤지 딜러", dl_names, master)
+                if dealer is not None and dealer.csa.vm:   # VM 담보 통화는 마스터(ISDA CSA 적격담보) 기준
+                    st.caption(f"VM 담보 {dealer.csa.ccy} 현금"
+                               + (" (CD 커브로 할인)" if dealer.csa.ccy == "KRW" else ""))
+        st.caption({"ccp": "헤지는 CCP 청산 Par 거래. 계산 시 미러 거래의 고정금리를 조정해 거래일 가치 0으로 만든다.",
+                    "btb": "헤지는 고객 거래와 같은 조건(라인피 제외)의 딜러 양자 거래. 넘어온 오프마켓만큼 거래일에 VM 지급.",
+                    "line": "헤지는 딜러와 양자 Par 거래. 계산 시 미러 거래의 금리(FX 선도는 KRW 금액)를 조정해 거래일 가치 0으로 "
+                            "만든다. 고객 거래는 라인피만큼만 오프마켓이라는 전제.",
+                    "direct": "헤지 딜러와의 실제 조건. 고객 거래와 다른 금리·명목의 차이가 곧 라인피가 된다."}[hedge_kind])
+        is_fx = product == "FXFWD"
+        hedge_trade = None
+        if hedge_kind == "direct":
+            st.button("고객 거래의 미러로 다시 채우기", on_click=mirror_to_hedge)
+            h_r = leg_inputs("hr_", "헤지 수취 다리", "딜러가 지급", "receive", product)
+            h_p = leg_inputs("hp_", "헤지 지급 다리", "딜러가 수취", "pay", product)
+            hedge_trade = Trade([h_r, h_p], mat, product)
+
+    # ---- 3. 라인피 ----
+    with st.container(border=True):
+        section(3, "라인피")
+        RUN_C, RUN_H = ("고객 선도환율 마진", "헤지 선도환율 마진") if is_fx else ("고객 다리 running", "헤지 다리 running")
+        fee_opts = {"btb": [RUN_C, RUN_H, "upfront"], "line": [RUN_C], "ccp": [RUN_C],
+                    "direct": [RUN_C, RUN_H]}[hedge_kind]
+        if client_trade.call is not None:   # 콜러블: 고객 다리 running만 (콜되면 라인피도 멈춘다)
+            fee_opts = [RUN_C]
+        c1, c2, c3 = st.columns([1.15, 1, 1])
+        if st.session_state.get("fee_loc") not in fee_opts:
+            st.session_state["fee_loc"] = fee_opts[0]
+        fee_loc = c1.radio("손익분기 조정 다리" if hedge_kind == "direct" else "라인피 받는 방법", fee_opts, key="fee_loc",
+                           help="고객 다리: 고객 조건에 가산(무담보 익스포저 증가). 헤지 다리: 딜러 조건에서 차감(낼 VM 감소)")
+        fee_in = 0.0
+        if hedge_kind != "direct" and fee_loc != "upfront":
+            if is_fx:
+                qu_in = fx_quote_unit(client_trade)
+                fee_in = c2.number_input(f"라인피 (원/{'100엔' if qu_in == 100 else '외화 1단위'})",
+                                         key="fee_fx", step=0.1, format="%.2f", help="선도환율 마진") / qu_in
+            else:
+                fee_in = c2.number_input("라인피 (연 bp)", key="fee_bp", step=1.0, help="해당 다리 명목 기준")
+        upfront = 0.0
+        if hedge_kind in ("btb", "direct"):
+            upfront = c3.number_input("upfront 수취 (억원)", key="upfront_oku", step=1.0,
+                                      help="BTB에서 거래일에 현금으로 주고받는 수수료. 음수 = 지급")
+        loc_key = {RUN_C: "client", RUN_H: "hedge", "upfront": "upfront"}[fee_loc]
+
+        # 시장가 대비 차이 (라인피 전). 딜러 라인·CCP는 고객 거래가 라인피만큼만 오프마켓이라는 전제
+        QU = fx_quote_unit(client_trade) if is_fx else 1
+        GAP_UNIT = ("원/100엔" if QU == 100 else "원/외화 1단위") if is_fx else "bp"
+        for _w in size_warnings([client_trade] + ([hedge_trade] if hedge_trade else []),
+                                fee_in if (hedge_kind != "direct" and not is_fx and fee_loc != "upfront") else 0.0):
+            st.warning(_w)
+        if not validate():
+            gap = (_callable_gap(client_trade)[0] if client_trade.call is not None else market_gap(client_trade, m)) \
+                * (QU if is_fx else 1e4)
+            gap_txt_now = f"{gap:+,.2f}{'원' if is_fx else 'bp'}"
+            if hedge_kind in ("line", "ccp"):
+                tol = 0.05 if is_fx else 0.1
+                if abs(gap) > tol:
+                    st.warning(f"라인피를 넣기 전 고객 조건이 시장가와 {gap_txt_now} 다릅니다 (양수 = 은행 유리, {GAP_UNIT}). "
+                               "이 차이도 첫날 이익(라인피)에 더해집니다. 의도한 게 아니면 시장가로 맞추세요"
+                               + ("" if is_irs else ". 넘어온 오프마켓이 있는 거래라면 BTB를 선택하세요") + ".")
+                    st.button("고객 조건을 시장가로", on_click=set_irs_par if is_irs else set_client_par)
+                else:
+                    st.caption(f"고객 조건(라인피 전)은 시장가입니다 (차이 {gap_txt_now}).")
+            elif hedge_kind == "btb":
+                _v_off = (_callable_gap(client_trade)[1] if client_trade.call is not None
+                          else trade_value_today(client_trade, m))
+                st.caption(f"넘어온 오프마켓 (라인피 전, 은행 기준): {_v_off / OKU:+,.1f}억 "
+                           f"= 고객 다리 {gap_txt_now}")
+
+    st.caption("계산할 상대방: 고객 " + (client.name if client else "(고르지 않음)") + ", 헤지 "
+               + (dealer.name if dealer else "(고르지 않음)") + ". 거래와 맞는지 확인하고 계산하세요.")
+    if st.button("계산", type="primary", width="stretch"):
+        errs = validate()
+        if errs:
+            st.error(" / ".join(errs))
+        else:
+            sig = input_signature()
+            hedge_used = market_hedge(client_trade, m, dealer, params) if hedge_kind in ("line", "ccp") else hedge_trade
+            if hedge_used is None and client_trade.form == "deposit":   # 예금 BTB: 같은 쿠폰의 콜러블 스왑 (딜러 콜 보유)
+                hedge_used = cl.deposit_hedge(client_trade)
+            deal = build_deal(client_trade, client, dealer, hedge=hedge_used, fee_location=loc_key,
+                              fee=fee_in, upfront_krw=upfront * OKU)
+            with st.spinner("시뮬레이션 중"):
+                base = run(deal, m, params)
+                be = breakeven(deal, m, params, base=base)
+                # BTB에서 upfront만으로 받을 때의 손익분기: running 라인피 없는 같은 구조의 비용
+                zero = None
+                if hedge_kind == "btb" and loc_key != "upfront":
+                    zero = run(build_deal(client_trade, client, dealer, fee_location="upfront"), m, params)
+                # upfront 방식에서 running으로 대신 받는다면: upfront 0, 고객 다리 라인피 0에서 손익분기
+                be_running = None
+                if loc_key == "upfront":
+                    be_running = breakeven(build_deal(client_trade, client, dealer, hedge=hedge_used,
+                                                      fee_location="client", fee=0.0), m, params)
+            # 여신환산율 참고 표시 (L-088): 로컬 표가 있을 때만
+            _tbl = ccf.load_table()
+            ccf_use = (ccf.usage(_tbl, client_trade.product, client_trade.maturity,
+                                 ccf.notional_krw(client_trade, m.spot), base.v0_client) if _tbl else None)
+            # 사후 검증용 기록 (L-092). 실패해도 계산은 막지 않는다
+            store.log_calculation(store.calc_record(
+                deal, base, be, params, dict(market_src=st.session_state["market_src"], as_of=m.as_of,
+                                             hedge_kind=hedge_kind, fee_location=loc_key,
+                                             fee=fee_delta(client_trade, fee_in), upfront_krw=upfront * OKU)))
+            st.session_state["result"] = dict(deal=deal, base=base, be=be, zero=zero, be_running=be_running,
+                                              hedge_kind=hedge_kind, loc=loc_key, fee=fee_delta(client_trade, fee_in),
+                                              upfront=upfront * OKU, unit_pv=fee_unit_pv(deal, m), is_fx=is_fx,
+                                              qu=QU, client_no_fee=client_trade, params=params, sig=sig,
+                                              product_key=product, ccf=ccf_use, bank=bank_el(deal, m, base))
+
 
 def bank_el_section(res, r, be, deal, conv, fmt, UL):
     """은행 관리회계 방식 E/L 비교 (DECISIONS M30). 라인피 계산과 별개의 참고 표시."""
     bk = res["bank"]
     line_fee = res["hedge_kind"] in ("btb", "line", "ccp") and res["loc"] != "upfront"
-    with st.expander("은행 관리회계 기준 E/L 비교 (CEM, 매월 일할, 은행간 30%, 자본비용 없음)"):
+    with st.container():
+        st.caption("은행 관리회계 기준: CEM, 매월 일할, 은행간 30%, 자본비용 없음. 라인피 계산과 별개의 참고 표시")
         bank_net = r.day1 - bk.total
         k = st.columns(3)
         k[0].metric("은행식 E/L 합계 (할인 전)", f"{bk.total / OKU:,.2f}억", f"{conv(bk.total):+.2f} {UL}", delta_color="off",
@@ -1063,113 +1119,120 @@ def bank_el_section(res, r, be, deal, conv, fmt, UL):
                    "VM 담보 상대방은 재조달비용 0, 가산율만. 은행간은 업종이 금융기관인 상대방과 CCP. 라인피 계산에는 쓰지 않는다.")
 
 
-res = st.session_state.get("result")
-if res and (not isinstance(res["base"], Run) or "sig" not in res):
-    # 서버 실행 중 엔진·화면 코드가 바뀌면 이전 형식의 결과가 남는다. 버리고 다시 계산하게 한다
-    del st.session_state["result"]
-    res = None
-    st.info("계산 코드가 바뀌어 이전 결과를 지웠습니다. '계산'을 다시 눌러 주세요.")
-if res:
+def render_result(res: dict):
+    """오른쪽 결과 영역: 답(손익분기 라인피·손익) → 손익 단계 차트 → 세부 탭."""
     r, be, deal, fx_mode, rp, qu = res["base"], res["be"], res["deal"], res["is_fx"], res["params"], res["qu"]
     # 화면 단위: 통화스왑·IRS는 연 bp(조정 다리 명목 기준), FX 선도는 원/외화 1단위(엔은 100엔당)
     UL = ("원/100엔" if qu == 100 else "원/외화 1단위") if fx_mode else "연 bp"
     conv = (lambda krw: krw / res["unit_pv"] * qu) if fx_mode else (lambda krw: krw / res["unit_pv"] * 1e4)
     fmt = (lambda d: f"{d * qu:,.2f}원") if fx_mode else (lambda d: f"{d * 1e4:,.2f}bp")
-    st.divider()
-    st.subheader("4. 결과")
     if res["sig"] != input_signature():
         st.warning("계산 후 입력이 바뀌었습니다. 아래 결과는 이전 입력 기준입니다. '계산'을 다시 누르세요.")
     hb = r.breakeven_hurdle()
-    # 입력 요약: 이 결과를 계산한 입력 (지금 화면의 입력이 아니라 계산 때 저장한 것)
     ct = res["client_no_fee"]
-    leg_txt = " / ".join(
-        f"{'은행 수취' if l.direction == 'receive' else '은행 지급'} {l.notional / UNIT[l.ccy][0]:,.2f}{UNIT[l.ccy][1]} "
-        f"({leg_words(l)})" for l in ct.legs)
-    if res["loc"] == "upfront":
-        fee_txt = f"upfront {res['upfront'] / OKU:,.2f}억원"
-    else:
-        fee_num = res["fee"] * (1 if fx_mode else 1e4) * (100 if qu == 100 else 1)
-        fee_txt = f"{fee_num:,.2f}{'원/100엔' if qu == 100 else '원/외화 1단위'}" if fx_mode else f"연 {fee_num:,.2f}bp"
-        fee_txt += f" ({fee_loc_label(res['loc'], fx_mode)})"
-        if res["upfront"]:
-            fee_txt += f", upfront {res['upfront'] / OKU:,.2f}억원"
     hk = {"btb": "BTB", "line": "딜러 라인 Par", "ccp": "CCP", "direct": "직접 입력"}[res["hedge_kind"]]
-    st.markdown(
-        f"**입력 요약** (이 결과를 계산한 입력)  \n"
-        f"상품 {PRODUCTS[res.get('product_key', ct.product)]}, 만기 {ct.maturity:g}년  \n"
-        f"{leg_txt}  \n"
-        f"고객 {deal.client.name}, 헤지 {deal.dealer.name} ({hk}), 라인피 {fee_txt}"
-        + (f"  \n콜러블 {'예금' if ct.form == 'deposit' else '스왑'}: 콜 금지 {ct.call.first:g}년, 연 {ct.call.freq}회 콜 "
-           "(헤지 딜러 최적 콜, 같은 날 고객 거래 콜)" if ct.call else ""))
-    # 계산에 쓴 주요 파라미터 (L-091): 사후에 어떤 값으로 낸 결과인지 알 수 있게
-    kap = ("과거 추정 " if rp.rate_mean_reversion is None else "관리자 입력 ") + (
-        ", ".join(f"{c} {v:.3f}" for c, v in r.kappa.items()) if r.kappa else "없음")
-    st.caption(
-        f"계산에 쓴 파라미터: LGD {deal.client.lgd:.0%}, CET1 목표 {rp.capital_ratio:.1%}, 세후 요구수익률 {rp.hurdle_after_tax:.1%}, "
-        f"세율 {rp.tax_rate:.1%}, KVA 조달 alpha {rp.kva_funding_spread * 1e4:.0f}bp, 금리 kappa({kap}), "
-        f"금리 변동성 배수 x{rp.rate_vol_scale:g}, 경로 수 {rp.n_paths:,}, BA-CVA 한계계수 {rp.ba_cva_marginal_factor:g}, "
-        f"FTP USD {rp.ftp_spread * 1e4:.0f}bp / KRW {rp.ftp_spread_krw * 1e4:.0f}bp, IM 조달 스프레드 {rp.im_funding_spread * 1e4:.0f}bp, "
-        f"FBA {'인정' if rp.recognise_fba else '불인정'}, 운영위험 BIC {rp.op_risk_bic:.0%} x ILM {rp.op_risk_ilm:g} / {rp.op_risk_years}년, "
-        f"건당 처리 비용 {rp.processing_cost_krw:,.0f}원")
-    be_line = ("0% 미만 (어떤 요구수익률에서도 손실)" if hb is None
-               else (f"{hb:.1%}" if hb < 0.5 else "50% 이상 (찾는 범위 0~50% 밖이라 숫자가 아니라 '50% 이상'으로 읽는다. 50%까지 올려도 이익이 남는다)"))
-    if res["loc"] != "upfront" and res["hedge_kind"] != "direct":
-        fee_ask = (f"- 손익분기 라인피: **{fmt(res['fee'] + be.extra)}** (제안 {fmt(res['fee'])} → "
-                   f"{'부족' if be.extra > 0 else '충분 (여유)'} {fmt(abs(be.extra))})")
-    else:
-        fee_ask = None
-    st.markdown("**한눈에** (묻는 숫자)  \n"
-                f"- 자본비용 반영 손익: **{r.net / OKU:+,.2f}억원** ({'이익' if r.net >= 0 else '손실'})  \n"
-                f"- 첫날 이익: {r.day1 / OKU:,.2f}억원 (아래 단계별 표의 첫 줄과 같은 값)  \n"
-                + (fee_ask + "  \n" if fee_ask else "")
-                + f"- 손익분기 세후 요구수익률: {be_line}")
-    if res.get("ccf"):
-        cu = res["ccf"]
-        st.caption(f"참고: 여신환산율 기준 한도 사용액 {cu['total'] / OKU:,.1f}억원 = {cu['row']} 환산율 {cu['rate']:.2%} x 명목 "
-                   f"{cu['notional'] / OKU:,.0f}억원 + 양의 시가 {cu['positive_mv'] / OKU:,.1f}억원 (여신 부서 표, 라인피 계산에는 쓰지 않음)")
-    if res["hedge_kind"] in ("line", "ccp"):
-        ht = deal.hedge_trade
-        terms = " / ".join(
-            f"{'수취' if l.direction == 'receive' else '지급'} {l.ccy} "
-            + (f"{l.notional / UNIT[l.ccy][0]:,.2f}{UNIT[l.ccy][1]}" if ht.product == "FXFWD"
-               else (f"{l.rate * 100:.4f}%" if l.kind == "fixed" else f"{FLOAT_INDEX[l.ccy]} + {l.rate * 1e4:.2f}bp"))
-            for l in ht.legs)
-        st.caption(f"{'CCP' if res['hedge_kind'] == 'ccp' else '딜러 라인'} Par 헤지 조건 (거래일 가치 0): {terms}")
-    k = st.columns(4)
-    k[0].metric("첫날 이익", f"{r.day1 / OKU:,.2f}억", f"고객 {r.v0_client / OKU:,.2f} / 헤지 {r.v0_hedge / OKU:,.2f}",
-                delta_color="off")
-    k[1].metric("회계 손익 (E/L만 차감)", f"{r.accounting_net / OKU:,.2f}억", f"{conv(r.accounting_net):+.2f} {UL}")
-    k[2].metric("자본비용 반영 손익", f"{r.net / OKU:,.2f}억", f"{conv(r.net):+.2f} {UL}",
-                help=f"몬테카를로 표준오차 ±{r.net_se / OKU:,.2f}억 (±{abs(conv(r.net_se)):.2f} {UL}). "
-                     "대조 난수, 조달이익 인정 시 FVA는 해석적")
-    k[3].metric("손익분기 세후 요구수익률 (자본비용 반영)",
-                "0% 미만 (전 구간 손실)" if hb is None else (f"{hb:.1%}" if hb < 0.5 else "50% 이상 (전 구간 이익)"),
-                f"입력 {rp.hurdle_after_tax:.1%}", delta_color="off")
-    if r.mc_check and r.mc_check[0] >= max(3, 0.1 * r.mc_check[1]):
-        st.warning(f"음수 평균회귀(연 {min((r.kappa or {0: 0.0}).values()):+.2f})에서 시뮬레이션이 수렴하지 않았습니다: 경로 평균 시가가 "
-                   f"오늘 커브의 선도가치와 {r.mc_check[1]}개 시점 중 {r.mc_check[0]}개에서 표준오차 3배 넘게 다릅니다. "
-                   "화면의 표준오차는 이 편향을 반영하지 않아 작게 보일 수 있습니다. 이 결과는 신뢰하기 어렵습니다 "
-                   "(만기가 길고 음수 평균회귀가 클수록 심함).")
-    st.caption(f"몬테카를로 표준오차: 자본비용 반영 손익 ±{r.net_se / OKU:,.2f}억 (±{abs(conv(r.net_se)):.2f} {UL}), "
-               f"경로 {rp.n_paths:,}개 (대조 난수)")
-    if r.call is not None and len(r.call["times"]):
-        pr, tt = r.call["prob"], r.call["times"]
-        st.caption(f"콜러블: 콜일 {len(tt)}개 (첫 콜 {tt[0]:.2f}년). 시뮬레이션 경로 기준 누적 콜 확률: 첫 콜일 {pr[0]:.0%}, "
-                   f"{'5번째 콜일 ' + format(pr[4], '.0%') + ', ' if len(pr) > 4 else ''}마지막 콜일 {pr[-1]:.0%}. "
-                   f"보정 sigma {r.call['sigma'].min() * 1e4:.0f}~{r.call['sigma'].max() * 1e4:.0f}bp, "
-                   f"kappa {r.call['kappa']:+.3f}. 콜되면 남은 라인피도 받지 못한다 (라인피 bp는 콜 반영 연금 기준)")
-    if hb is not None and hb >= 0.5:
-        worst, h_at = r.worst_net()
-        st.caption(f"요구수익률이 높아지면 KVA의 할인(e^-ht)이 커져 KVA가 다시 줄어든다. 0~50% 구간 최저 손익은 "
-                   f"{worst / OKU:,.2f}억 (세후 {h_at:.1%}).")
 
+    # ---- 답: 손익분기 조건 (헤지·수수료 방식마다 묻는 숫자가 다르다) ----
+    gap_txt = lambda extra: f"{fmt(abs(extra))} {'부족' if extra > 0 else '여유'}"
+    gap_color = "inverse" if be.extra > 0 else "normal"
+    where = "고객" if deal.solve_on == "client" else "헤지"
+    answer, second = None, None
+
+    def fwd_rate(tr: Trade) -> float:
+        krw = next(l for l in tr.legs if l.ccy == "KRW")
+        fx = next(l for l in tr.legs if l.ccy != "KRW")
+        return krw.notional / fx.notional
+
+    if res["hedge_kind"] in ("btb", "line", "ccp") and res["loc"] != "upfront":
+        need = res["fee"] + be.extra
+        answer = dict(label="손익분기 라인피", value=fmt(need),
+                      delta=f"제안 {fmt(res['fee'])} → {gap_txt(be.extra)}", delta_color=gap_color)
+        if fx_mode:
+            base_k = fwd_rate(res["client_no_fee"])
+            sgn = 1 if next(l for l in deal.client_trade.legs if l.ccy == "KRW").direction == "receive" else -1
+            if res["loc"] == "hedge":   # 라인피가 헤지 쪽 마진이면 고객 환율은 그대로고 헤지 환율이 바뀐다 (L-054)
+                second = dict(label=f"손익분기 헤지 선도환율 ({UL})", value=f"{(base_k - sgn * need) * qu:,.2f}",
+                              delta=f"고객 환율 {base_k * qu:,.2f} 그대로, 마진 전 헤지 {base_k * qu:,.2f}", delta_color="off")
+            else:
+                second = dict(label=f"손익분기 고객 선도환율 ({UL})", value=f"{(base_k + sgn * need) * qu:,.2f}",
+                              delta=f"마진 전 {base_k * qu:,.2f}", delta_color="off")
+        elif res["hedge_kind"] == "btb":
+            second = dict(label="BTB upfront로만 받는다면", value=f"{-res['zero'].net / OKU:,.1f}억",
+                          delta="running 라인피 없이 거래일 현금으로", delta_color="off")
+    elif res["loc"] == "upfront":
+        answer = dict(label="손익분기 upfront", value=f"{(res['upfront'] - r.net) / OKU:,.1f}억",
+                      delta=f"입력 {res['upfront'] / OKU:,.1f}억", delta_color="off")
+        second = dict(label=f"running으로 받는다면 ({fee_loc_label('client', fx_mode)})", value=fmt(res["be_running"].extra),
+                      delta="upfront 없이 고객 다리 라인피만으로", delta_color="off")
+    else:   # 직접 입력: 조정 다리의 손익분기 조건
+        tr = deal.client_trade if deal.solve_on == "client" else deal.hedge_trade
+        if fx_mode:
+            now = fwd_rate(tr)
+            krw = next(l for l in tr.legs if l.ccy == "KRW")
+            target = now + (1 if krw.direction == "receive" else -1) * be.extra
+            answer = dict(label=f"{where} 손익분기 선도환율 ({UL})", value=f"{target * qu:,.2f}",
+                          delta=f"현재 {now * qu:,.2f} → {gap_txt(be.extra)}", delta_color=gap_color)
+        else:
+            leg = tr.legs[tr.leg("receive" if deal.solve_on == "client" else "pay")]
+            sign = 1 if deal.solve_on == "client" else -1
+            scale, unit, nd = (100, "%", 4) if leg.kind == "fixed" else (1e4, "bp", 2)
+            now, target = leg.rate * scale, (leg.rate + sign * be.extra) * scale
+            answer = dict(label=f"{where} {leg.ccy} 다리 손익분기 {'금리' if leg.kind == 'fixed' else '스프레드'}",
+                          value=f"{target:.{nd}f}{unit}", delta=f"현재 {now:.{nd}f}{unit} → {gap_txt(be.extra)}",
+                          delta_color=gap_color)
+        second = dict(label="부족분을 upfront로 받는다면", value=f"{max(-r.net, 0) / OKU:,.1f}억",
+                      delta="자본비용 반영 손익이 이미 양수면 0", delta_color="off")
+
+    with st.container(border=True, key="hero"):
+        st.markdown(f"<div class='res-head'>결과<span>{PRODUCTS[res.get('product_key', ct.product)]} {ct.maturity:g}년 · "
+                    f"고객 {deal.client.name} · 헤지 {deal.dealer.name} ({hk})</span></div>", unsafe_allow_html=True)
+        k = st.container(key="hero_top").columns([1.25, 1, 1])
+        k[0].metric(**answer, help=(f"{fee_loc_label(res['loc'], fx_mode)}. " if res["loc"] != "upfront" else "")
+                    + f"세후 요구수익률 {rp.hurdle_after_tax:.1%}에서 자본비용 반영 손익 = 0. 표준오차 ±{fmt(be.extra_se)}")
+        k[1].metric("자본비용 반영 손익", f"{r.net / OKU:+,.2f}억", f"{conv(r.net):+.2f} {UL}",
+                    help=f"몬테카를로 표준오차 ±{r.net_se / OKU:,.2f}억 (±{abs(conv(r.net_se)):.2f} {UL}). "
+                         "대조 난수, 조달이익 인정 시 FVA는 해석적")
+        k[2].metric("손익분기 세후 요구수익률",
+                    "0% 미만" if hb is None else (f"{hb:.1%}" if hb < 0.5 else "50% 이상"),
+                    f"입력 {rp.hurdle_after_tax:.1%}", delta_color="off",
+                    help="0% 미만: 어떤 요구수익률에서도 손실. 50% 이상: 찾는 범위 0~50% 밖, 50%까지 올려도 이익")
+        k = st.columns([1.25, 1, 1])
+        k[0].metric("첫날 이익", f"{r.day1 / OKU:,.2f}억", f"고객 {r.v0_client / OKU:,.2f} / 헤지 {r.v0_hedge / OKU:,.2f}",
+                    delta_color="off")
+        k[1].metric("회계 손익 (E/L만 차감)", f"{r.accounting_net / OKU:,.2f}억", f"{conv(r.accounting_net):+.2f} {UL}")
+        if second:
+            k[2].metric(**second)
+        if not be.converged:
+            st.warning(f"손익분기 반복이 허용오차({'0.0001원' if fx_mode else '0.001bp'} = {be.tol_krw / OKU:,.4f}억) 안으로 "
+                       "수렴하지 않았습니다. 마지막 순마진 "
+                       f"{be.runs[-1][1].net / OKU:+,.3f}억. '반복 기록' 탭을 확인하세요.")
+        if r.mc_check and r.mc_check[0] >= max(3, 0.1 * r.mc_check[1]):
+            st.warning(f"음수 평균회귀(연 {min((r.kappa or {0: 0.0}).values()):+.2f})에서 시뮬레이션이 수렴하지 않았습니다: 경로 평균 시가가 "
+                       f"오늘 커브의 선도가치와 {r.mc_check[1]}개 시점 중 {r.mc_check[0]}개에서 표준오차 3배 넘게 다릅니다. "
+                       "화면의 표준오차는 이 편향을 반영하지 않아 작게 보일 수 있습니다. 이 결과는 신뢰하기 어렵습니다 "
+                       "(만기가 길고 음수 평균회귀가 클수록 심함).")
+        if r.call is not None and len(r.call["times"]):
+            pr, tt = r.call["prob"], r.call["times"]
+            st.caption(f"콜러블: 콜일 {len(tt)}개 (첫 콜 {tt[0]:.2f}년). 시뮬레이션 경로 기준 누적 콜 확률: 첫 콜일 {pr[0]:.0%}, "
+                       f"{'5번째 콜일 ' + format(pr[4], '.0%') + ', ' if len(pr) > 4 else ''}마지막 콜일 {pr[-1]:.0%}. "
+                       f"보정 sigma {r.call['sigma'].min() * 1e4:.0f}~{r.call['sigma'].max() * 1e4:.0f}bp, "
+                       f"kappa {r.call['kappa']:+.3f}. 콜되면 남은 라인피도 받지 못한다 (라인피 bp는 콜 반영 연금 기준)")
+
+    # ---- 손익 단계 (첫날 이익에서 비용을 차례로 뺀다) ----
     wf = [("첫날 이익", r.day1, "합계"), ("(-) E/L", -r.el, "차감"),
           ("= 회계 손익 (E/L만 차감)", r.accounting_net, "합계")]
     wf += [(f"(-) {n}", -v, "차감") for n, v in r.costs.items() if n.startswith(("FVA", "MVA"))]
     wf += [("= 조달비용 반영 손익", r.funded_net, "합계")]
     wf += [(f"(-) {n}", -v, "차감") for n, v in r.costs.items() if n.startswith("KVA")]
     wf += [("= 자본비용 반영 손익", r.net, "합계")]
-    with st.expander("손익 단계별 내역 (현재가치)", expanded=True):
+    st.markdown("<div class='blk'>손익 단계 <span>현재가치, 억원</span></div>", unsafe_allow_html=True)
+    st.altair_chart(waterfall_chart(wf, UL, conv), width="stretch")
+
+    names = ["손익 내역", "자본·익스포저", "연도별 손익"] + (["은행식 E/L"] if res.get("bank") is not None else []) \
+        + ["입력·계산 조건", "반복 기록"]
+    tabs = dict(zip(names, st.tabs(names)))
+
+    with tabs["손익 내역"]:
         wdf = pd.DataFrame([{"항목": n, "억원": v / OKU, UL: conv(v)} for n, v, _ in wf])
         bold = {i for i, (_, _, kind) in enumerate(wf) if kind == "합계"}
         st.dataframe(
@@ -1179,108 +1242,117 @@ if res:
         st.caption("회계 손익: 첫날 평가이익에서 예상손실(E/L)만 차감한 내부 위험조정영업수익 기준. "
                    "FVA·MVA는 이후 기간 손익으로 실제 발생하는 조달비용(현재가치). "
                    "KVA는 자본비용으로, 성과평가에는 잡히지 않는 비용.")
-
-    st.markdown(f"**손익분기 라인피** (세후 요구수익률 {rp.hurdle_after_tax:.1%}, 자본비용 반영 손익 = 0, "
-                f"표준오차 ±{fmt(be.extra_se)})")
-    if not be.converged:
-        st.warning(f"손익분기 반복이 허용오차({'0.0001원' if fx_mode else '0.001bp'} = {be.tol_krw / OKU:,.4f}억) 안으로 "
-                   "수렴하지 않았습니다. 마지막 순마진 "
-                   f"{be.runs[-1][1].net / OKU:+,.3f}억. 아래 '손익분기 반복 기록'을 확인하세요.")
-    q = st.columns(3)
-    gap_txt = lambda extra: f"{fmt(abs(extra))} {'부족' if extra > 0 else '여유'}"
-    gap_color = "inverse" if be.extra > 0 else "normal"
-    where = "고객" if deal.solve_on == "client" else "헤지"
-
-    def fwd_rate(tr: Trade) -> float:
-        krw = next(l for l in tr.legs if l.ccy == "KRW")
-        fx = next(l for l in tr.legs if l.ccy != "KRW")
-        return krw.notional / fx.notional
-
-    if res["hedge_kind"] in ("btb", "line", "ccp") and res["loc"] != "upfront":
-        need = res["fee"] + be.extra
-        q[0].metric(f"라인피 ({fee_loc_label(res['loc'], fx_mode)})", fmt(need),
-                    f"제안 {fmt(res['fee'])} → {gap_txt(be.extra)}", delta_color=gap_color)
-        if fx_mode:
-            base_k = fwd_rate(res["client_no_fee"])
-            sgn = 1 if next(l for l in deal.client_trade.legs if l.ccy == "KRW").direction == "receive" else -1
-            if res["loc"] == "hedge":   # 라인피가 헤지 쪽 마진이면 고객 환율은 그대로고 헤지 환율이 바뀐다 (L-054)
-                q[1].metric(f"손익분기 헤지 선도환율 ({UL})", f"{(base_k - sgn * need) * qu:,.2f}",
-                            f"고객 환율 {base_k * qu:,.2f} 그대로, 마진 전 헤지 {base_k * qu:,.2f}", delta_color="off")
-            else:
-                q[1].metric(f"손익분기 고객 선도환율 ({UL})", f"{(base_k + sgn * need) * qu:,.2f}",
-                            f"마진 전 {base_k * qu:,.2f}", delta_color="off")
-        elif res["hedge_kind"] == "btb":
-            need_up = -res["zero"].net
-            q[1].metric("BTB upfront로만 받는다면", f"{need_up / OKU:,.1f}억",
-                        "running 라인피 없이 거래일 현금으로", delta_color="off")
-    elif res["loc"] == "upfront":
-        q[0].metric("손익분기 upfront", f"{(res['upfront'] - r.net) / OKU:,.1f}억",
-                    f"입력 {res['upfront'] / OKU:,.1f}억", delta_color="off")
-        br = res["be_running"]
-        q[1].metric(f"running으로 받는다면 ({fee_loc_label('client', fx_mode)})", fmt(br.extra),
-                    "upfront 없이 고객 다리 라인피만으로", delta_color="off")
-    else:   # 직접 입력: 조정 다리의 손익분기 조건
-        tr = deal.client_trade if deal.solve_on == "client" else deal.hedge_trade
-        if fx_mode:
-            now = fwd_rate(tr)
-            krw = next(l for l in tr.legs if l.ccy == "KRW")
-            target = now + (1 if krw.direction == "receive" else -1) * be.extra
-            q[0].metric(f"{where} 손익분기 선도환율 ({UL})", f"{target * qu:,.2f}",
-                        f"현재 {now * qu:,.2f} → {gap_txt(be.extra)}", delta_color=gap_color)
-        else:
-            leg = tr.legs[tr.leg("receive" if deal.solve_on == "client" else "pay")]
-            sign = 1 if deal.solve_on == "client" else -1
-            scale, unit, nd = (100, "%", 4) if leg.kind == "fixed" else (1e4, "bp", 2)
-            now, target = leg.rate * scale, (leg.rate + sign * be.extra) * scale
-            q[0].metric(f"{where} {leg.ccy} 다리 손익분기 {'금리' if leg.kind == 'fixed' else '스프레드'}",
-                        f"{target:.{nd}f}{unit}", f"현재 {now:.{nd}f}{unit} → {gap_txt(be.extra)}",
-                        delta_color=gap_color)
-        q[1].metric("부족분을 upfront로 받는다면", f"{max(-r.net, 0) / OKU:,.1f}억",
-                    "자본비용 반영 손익이 이미 양수면 0", delta_color="off")
-    q[2].caption("라인피가 고객 익스포저나 딜러 VM을 바꾸므로 같은 난수로 다시 계산해 찾았다. "
-                 + (f"FX 선도는 선도환율 마진({UL})." if fx_mode else "bp는 해당 다리 명목 기준.")
-                 + " upfront는 익스포저를 바꾸지 않는다.")
-
-    a, b = st.columns([1, 1])
-    with a:
         st.markdown("**비용 항목** (양수 = 비용)")
         cost_df = pd.DataFrame([{"항목": n, "억원": v / OKU, UL: conv(v)} for n, v in r.costs.items()])
         bar = alt.Chart(cost_df).mark_bar(color=SERIES[0], cornerRadiusEnd=4, height=14).encode(
-            x=alt.X("억원:Q", title="억원"), y=alt.Y("항목:N", sort=None, title=None),
+            x=alt.X("억원:Q", title="억원"), y=alt.Y("항목:N", sort=None, title=None, axis=alt.Axis(labelLimit=260)),
             tooltip=["항목", alt.Tooltip("억원:Q", format=",.2f"), alt.Tooltip(f"{UL}:Q", format=",.2f")],
-        ).properties(height=34 * len(cost_df))
+        ).properties(height=30 * len(cost_df))
         st.altair_chart(bar, width="stretch")
-    with b:
         st.markdown("**요구수익률 민감도** (세후, 자본비용 반영 손익)")
         hs = [0.05, 0.07, 0.09, 0.10, 0.12, 0.15]
         hdf = pd.DataFrame([{"세후 요구수익률": f"{h:.0%}", "KVA 억원": r.kva_at(h) / OKU,
                              "손익 억원": r.net_at(h) / OKU, f"손익 {UL}": conv(r.net_at(h))} for h in hs])
         st.dataframe(hdf.style.format({"KVA 억원": "{:,.2f}", "손익 억원": "{:,.2f}", f"손익 {UL}": "{:+,.2f}"}),
                      hide_index=True, width="stretch")
+        if hb is not None and hb >= 0.5:
+            worst, h_at = r.worst_net()
+            st.caption(f"요구수익률이 높아지면 KVA의 할인(e^-ht)이 커져 KVA가 다시 줄어든다. 0~50% 구간 최저 손익은 "
+                       f"{worst / OKU:,.2f}억 (세후 {h_at:.1%}).")
+
+    with tabs["자본·익스포저"]:
         peak = r.total_capital.max()
         st.caption(f"최대 필요자본 {peak / OKU:,.1f}억 (최대 RWA {sum(r.rwa.values()).max() / OKU:,.0f}억), "
                    f"헤지 IM(은행이 낸 금액) 거래일 {r.im[0] / OKU:,.1f}억")
-
-    a, b = st.columns(2)
-    with a:
         st.markdown("**필요자본 경로** (기대값, CET1 목표비율 기준)")
-        st.altair_chart(line_chart(profile_df(r.times, r.capital), "억원", stacked=True),
-                        width="stretch")
-    with b:
+        st.altair_chart(line_chart(profile_df(r.times, r.capital), "억원", stacked=True), width="stretch")
         st.markdown("**고객 익스포저와 담보**")
         st.altair_chart(line_chart(profile_df(r.times, {
             "고객 기대 익스포저 (EE)": r.ee_client, "고객 PFE 95%": r.pfe_client,
             "딜러에 낸 VM 기대값": r.vm_posted}), "억원"), width="stretch")
 
-    with st.expander("연도별 관리회계 손익 (첫날 이익 인식 후 FVA 비용, 할인 전)"):
+    with tabs["연도별 손익"]:
+        st.caption("첫날 이익 인식 후 FVA 비용, 할인 전")
         pnl = pd.DataFrame(annual_pnl(r))
         for c in ["첫날 이익", "FVA 비용", "평균 RWA", "평균 필요자본"]:
             pnl[c] = pnl[c] / OKU
         st.dataframe(pnl.style.format({c: "{:,.2f}" for c in pnl.columns if c != "연도"}),
                      hide_index=True, width="stretch")
-    if res.get("bank") is not None:
-        bank_el_section(res, r, be, deal, conv, fmt, UL)
-    if be is not None:
-        with st.expander("손익분기 반복 기록"):
-            st.dataframe(pd.DataFrame([{f"조정 ({UL})": d * (qu if fx_mode else 1e4), "순마진 (억원)": rr.net / OKU}
-                                       for d, rr in be.runs]), hide_index=True)
+
+    if "은행식 E/L" in tabs:
+        with tabs["은행식 E/L"]:
+            bank_el_section(res, r, be, deal, conv, fmt, UL)
+
+    with tabs["입력·계산 조건"]:
+        leg_txt = "  \n".join(
+            f"- {'은행 수취' if l.direction == 'receive' else '은행 지급'} {l.notional / UNIT[l.ccy][0]:,.2f}{UNIT[l.ccy][1]} "
+            f"({leg_words(l)})" for l in ct.legs)
+        if res["loc"] == "upfront":
+            fee_txt = f"upfront {res['upfront'] / OKU:,.2f}억원"
+        else:
+            fee_num = res["fee"] * (1 if fx_mode else 1e4) * (100 if qu == 100 else 1)
+            fee_txt = f"{fee_num:,.2f}{'원/100엔' if qu == 100 else '원/외화 1단위'}" if fx_mode else f"연 {fee_num:,.2f}bp"
+            fee_txt += f" ({fee_loc_label(res['loc'], fx_mode)})"
+            if res["upfront"]:
+                fee_txt += f", upfront {res['upfront'] / OKU:,.2f}억원"
+        st.markdown(
+            f"**입력 요약** (이 결과를 계산한 입력)  \n"
+            f"상품 {PRODUCTS[res.get('product_key', ct.product)]}, 만기 {ct.maturity:g}년  \n"
+            f"{leg_txt}  \n"
+            f"고객 {deal.client.name}, 헤지 {deal.dealer.name} ({hk}), 라인피 {fee_txt}"
+            + (f"  \n콜러블 {'예금' if ct.form == 'deposit' else '스왑'}: 콜 금지 {ct.call.first:g}년, 연 {ct.call.freq}회 콜 "
+               "(헤지 딜러 최적 콜, 같은 날 고객 거래 콜)" if ct.call else ""))
+        if res["hedge_kind"] in ("line", "ccp"):
+            ht = deal.hedge_trade
+            terms = " / ".join(
+                f"{'수취' if l.direction == 'receive' else '지급'} {l.ccy} "
+                + (f"{l.notional / UNIT[l.ccy][0]:,.2f}{UNIT[l.ccy][1]}" if ht.product == "FXFWD"
+                   else (f"{l.rate * 100:.4f}%" if l.kind == "fixed" else f"{FLOAT_INDEX[l.ccy]} + {l.rate * 1e4:.2f}bp"))
+                for l in ht.legs)
+            st.caption(f"{'CCP' if res['hedge_kind'] == 'ccp' else '딜러 라인'} Par 헤지 조건 (거래일 가치 0): {terms}")
+        if res.get("ccf"):
+            cu = res["ccf"]
+            st.caption(f"참고: 여신환산율 기준 한도 사용액 {cu['total'] / OKU:,.1f}억원 = {cu['row']} 환산율 {cu['rate']:.2%} x 명목 "
+                       f"{cu['notional'] / OKU:,.0f}억원 + 양의 시가 {cu['positive_mv'] / OKU:,.1f}억원 (여신 부서 표, 라인피 계산에는 쓰지 않음)")
+        # 계산에 쓴 주요 파라미터 (L-091): 사후에 어떤 값으로 낸 결과인지 알 수 있게
+        kap = ("과거 추정 " if rp.rate_mean_reversion is None else "관리자 입력 ") + (
+            ", ".join(f"{c} {v:.3f}" for c, v in r.kappa.items()) if r.kappa else "없음")
+        st.markdown("**계산에 쓴 파라미터**")
+        st.caption(
+            f"LGD {deal.client.lgd:.0%}, CET1 목표 {rp.capital_ratio:.1%}, 세후 요구수익률 {rp.hurdle_after_tax:.1%}, "
+            f"세율 {rp.tax_rate:.1%}, KVA 조달 alpha {rp.kva_funding_spread * 1e4:.0f}bp, 금리 kappa({kap}), "
+            f"금리 변동성 배수 x{rp.rate_vol_scale:g}, 경로 수 {rp.n_paths:,}, BA-CVA 한계계수 {rp.ba_cva_marginal_factor:g}, "
+            f"FTP USD {rp.ftp_spread * 1e4:.0f}bp / KRW {rp.ftp_spread_krw * 1e4:.0f}bp, IM 조달 스프레드 {rp.im_funding_spread * 1e4:.0f}bp, "
+            f"FBA {'인정' if rp.recognise_fba else '불인정'}, 운영위험 BIC {rp.op_risk_bic:.0%} x ILM {rp.op_risk_ilm:g} / {rp.op_risk_years}년, "
+            f"건당 처리 비용 {rp.processing_cost_krw:,.0f}원")
+        st.caption(f"몬테카를로 표준오차: 자본비용 반영 손익 ±{r.net_se / OKU:,.2f}억 (±{abs(conv(r.net_se)):.2f} {UL}), "
+                   f"경로 {rp.n_paths:,}개 (대조 난수). 손익분기는 라인피가 고객 익스포저나 딜러 VM을 바꾸므로 같은 난수로 "
+                   "다시 계산해 찾았다. "
+                   + (f"FX 선도는 선도환율 마진({UL})." if fx_mode else "bp는 해당 다리 명목 기준.")
+                   + " upfront는 익스포저를 바꾸지 않는다.")
+
+    with tabs["반복 기록"]:
+        st.dataframe(pd.DataFrame([{f"조정 ({UL})": d * (qu if fx_mode else 1e4), "순마진 (억원)": rr.net / OKU}
+                                   for d, rr in be.runs]), hide_index=True, width="stretch")
+
+
+res = st.session_state.get("result")
+_code_changed = False
+if res and (not isinstance(res["base"], Run) or "sig" not in res):
+    # 서버 실행 중 엔진·화면 코드가 바뀌면 이전 형식의 결과가 남는다. 버리고 다시 계산하게 한다
+    del st.session_state["result"]
+    res = None
+    _code_changed = True
+with right:
+    with st.container(key="res_pane"):
+        if _code_changed:
+            st.info("계산 코드가 바뀌어 이전 결과를 지웠습니다. '계산'을 다시 눌러 주세요.")
+        if res:
+            render_result(res)
+        else:
+            with st.container(border=True, key="empty"):
+                st.markdown("<div class='res-head'>결과</div><div class='empty-msg'>왼쪽에서 거래·상대방·라인피를 넣고 "
+                            "<b>계산</b>을 누르면 여기에 손익분기 라인피와 손익이 나옵니다.</div>", unsafe_allow_html=True)
+                _todo = validate()
+                if _todo:
+                    st.caption("남은 입력: " + " / ".join(_todo))
