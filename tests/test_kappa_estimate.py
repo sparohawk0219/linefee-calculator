@@ -54,6 +54,11 @@ def test_engine():
     mk = replace(m, hist={**m.hist, "kappa": {"USD": 0.04, "KRW": 0.02, "KRW_irs": 0.06}})
     check("hist kappa를 기본으로", rate_kappas(mk, ["USD", "KRW", "JPY"], p) == {"USD": 0.04, "KRW": 0.02, "JPY": 0.0})
     check("원화 IRS(local)는 KRW IRS 추정치", rate_kappas(mk, ["KRW"], p, local=True) == {"KRW": 0.06})
+    mneg = replace(m, hist={**m.hist, "kappa": {"USD": 0.02, "KRW": -0.003, "JPY": -0.015}})
+    check("추정치 하한 1% (M34): 음수 추정은 1%, 그 위는 그대로",
+          rate_kappas(mneg, ["USD", "KRW", "JPY"], p) == {"USD": 0.02, "KRW": 0.01, "JPY": 0.01})
+    check("관리자 입력에는 하한이 없다 (음수 허용)",
+          rate_kappas(mneg, ["JPY"], replace(p, rate_mean_reversion=-0.01)) == {"JPY": -0.01})
     check("관리자 입력이 우선", rate_kappas(mk, ["USD", "KRW"], replace(p, rate_mean_reversion=0.01))
           == {"USD": 0.01, "KRW": 0.01})
     k = 0.04

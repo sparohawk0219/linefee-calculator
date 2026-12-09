@@ -47,14 +47,22 @@ def _nearest_corr(c: np.ndarray) -> np.ndarray:
 REF_TENOR = 10.0     # 과거 변동성 추정 만기 (년). kappa가 있으면 이 만기 제로금리 변동성을 유지하도록 sigma를 맞춘다 (M26)
 
 
+KAPPA_FLOOR = 0.01   # 과거 추정 kappa의 하한 (연 1%, M34). 엔·원은 단기 금리가 묶여 추정치가 음수(발산)로 나온다
+
+
 def rate_kappas(m: MarketData, ccys, p: BankParams, local: bool = False) -> dict:
-    """통화별 금리 평균회귀 kappa. 관리자 입력(p.rate_mean_reversion)이 있으면 모든 통화에 그 값,
-    없으면(None) 스냅샷 과거 추정치(hist['kappa'], M26. local이면 KRW는 KRW IRS 추정치 'KRW_irs'), 추정치가 없으면 0(Ho-Lee).
+    """통화별 금리 평균회귀 kappa. 관리자 입력(p.rate_mean_reversion)이 있으면 모든 통화에 그 값(하한 없음),
+    없으면(None) 스냅샷 과거 추정치(hist['kappa'], M26. local이면 KRW는 KRW IRS 추정치 'KRW_irs')에 하한 KAPPA_FLOOR(M34),
+    추정치가 없으면 0(Ho-Lee).
     """
     if p.rate_mean_reversion is not None:
         return {c: float(p.rate_mean_reversion) for c in ccys}
     est = (m.hist or {}).get("kappa", {})
-    return {c: float(est.get(f"{c}_irs" if local and c == "KRW" and f"{c}_irs" in est else c, 0.0)) for c in ccys}
+    out = {}
+    for c in ccys:
+        k = est.get(f"{c}_irs" if local and c == "KRW" and f"{c}_irs" in est else c)
+        out[c] = 0.0 if k is None else max(float(k), KAPPA_FLOOR)
+    return out
 
 
 def hw_sigma_scale(kappa: float, ref: float = REF_TENOR) -> float:

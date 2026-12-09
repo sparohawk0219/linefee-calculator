@@ -50,7 +50,7 @@ _reload_engine_if_changed()
 from linefee.market import (LEGACY_SNAPSHOT, SNAPSHOT, fetch, load, load_legacy,  # noqa: E402  (다시 읽은 뒤 이름을 묶는다)
                             snapshot_guide)
 from linefee.bank_el import bank_el  # noqa: E402
-from linefee.engine import trade_value_today  # noqa: E402
+from linefee.engine import KAPPA_FLOOR, trade_value_today  # noqa: E402
 from linefee.pricing import (Run, annual_pnl, breakeven, fee_unit_pv, market_gap,  # noqa: E402
                              market_hedge, par_client, run)
 from linefee import callable as cl  # noqa: E402
@@ -647,7 +647,8 @@ with st.sidebar:
                                  help="스냅샷의 2·5·10·20·30년 금리 변동성 비율로 추정한 통화별 kappa (M26). "
                                       "추정값이 없는 스냅샷이면 0. sigma는 10년 금리 변동성을 유지하도록 다시 맞춘다")
         if kappa_auto:
-            st.caption("스냅샷 추정 kappa: " + (", ".join(f"{c} {v:+.3f}" for c, v in est_k.items()) if est_k
+            st.caption("스냅샷 추정 kappa: " + (", ".join(f"{c} {v:+.3f}" for c, v in est_k.items())
+                                                + f" (계산에는 하한 {KAPPA_FLOOR:.0%} 적용, M34)" if est_k
                                                 else "없음 (다만기 과거 금리를 받은 스냅샷이 아님) → 0"))
         kappa = None if kappa_auto else st.number_input(
             "금리 평균회귀 (연, 모든 통화)", value=float(sp.rate_mean_reversion or 0.0), step=0.01, key="adm_kappa")
