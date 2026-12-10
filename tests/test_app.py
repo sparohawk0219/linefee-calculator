@@ -332,6 +332,18 @@ def test_callable_ui():
           not any(k.startswith(("KVA (고객", "E/L (고객")) for k in r.costs))
     check("콜 확률을 보여준다", r.call is not None and 0 < r.call["prob"][-1] <= 1
           and any("콜러블: 콜일" in c.value for c in at.caption))
+    # 콜일 0개 (L-119): 5년 분기 거래에 콜 금지 4.9년, 연 1회 콜이면 콜 가능한 지급일이 없다
+    at = new_app()
+    at.radio(key="product").set_value("KRWIRS").run()
+    at.number_input(key="mat").set_value(5.0).run()
+    at.checkbox(key="call_on").check().run()
+    at.number_input(key="call_first").set_value(4.9).run()
+    at.selectbox(key="cl_name").set_value("기업 C").run()
+    at.selectbox(key="dl_name").set_value("딜러 B").run()
+    button(at, "계산").click().run()
+    check("콜 금지 4.9년 / 만기 5년(연 1회 콜): 오류가 뜨고 계산하지 않는다",
+          not at.exception and "result" not in at.session_state
+          and any("콜 가능한 지급일이 없음" in e.value for e in at.error))
 
 
 def test_validate_params():

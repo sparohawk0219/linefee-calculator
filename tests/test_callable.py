@@ -96,4 +96,112 @@ cl.swaption_vol = _orig
 par_v = (np.interp(0, sol1.xs, sol1.option["hedge"][0]) - np.interp(0, sol0.xs, sol0.option["hedge"][0])) / 0.01
 c.ok(f"콜일별 vega 합 {vr[0].sum() / 1e6:.2f}mn ~ 전체 변동성 1% vega {par_v / 1e6:.2f}mn (10% 이내)",
      abs(vr[0].sum() / par_v - 1) < 0.10)
+
+# 거꾸로 풀기 수치 (L-093): 30년 제로 예금 콜 반영 파가 격자에 수렴하고 시간 격자에 불변
+dep30 = Trade([Leg("USD", N, "pay", "zero", 0.05, 1, "ACT/360", True, "local")], 30.0, "IRS", call=CallSpec(1.0, 1, "bank"),
+              form="deposit")
+
+
+def hedge_par(pp):
+    hd = cl.par_hedge(dep30, m, pp)
+    return next(l for l in hd.legs if l.kind == "zero").rate
+
+
+par30 = hedge_par(p)
+_saved = (cl.X_PER_SD, cl.CONV_SD, cl.X_MAX_POINTS)
+cl.X_PER_SD, cl.CONV_SD, cl.X_MAX_POINTS = 4 * cl.X_PER_SD, 2 * cl.CONV_SD, 4 * cl.X_MAX_POINTS
+try:
+    par30_fine = hedge_par(p)
+finally:
+    cl.X_PER_SD, cl.CONV_SD, cl.X_MAX_POINTS = _saved
+c.ok(f"30년 제로 예금 콜 반영 파: x 간격 1/4·커널 폭 2배에서 {1e4 * (par30_fine - par30):+.2f}bp (1bp 이내)",
+     abs(par30_fine - par30) < 1e-4)
+p_half = replace(p, dt=p.dt / 2, min_steps=2 * p.min_steps)
+h30 = cl.deposit_hedge(replace(dep30, legs=[replace(dep30.legs[0], rate=par30)]))
+v_a, v_b = cl.values_today(dep30, h30, m, p), cl.values_today(dep30, h30, m, p_half)
+c.ok("시간 격자 절반에서 거래일 가치(고객·헤지) 0.01bp 이내 불변",
+     max(abs(v_a[0] - v_b[0]), abs(v_a[1] - v_b[1])) < 1e-6 * N * m.spot["USD"] and len(v_b[2].grid) > len(v_a[2].grid))
+c.ok("시간 격자 절반에서 콜 반영 파 0.01bp 이내 불변", abs(hedge_par(p_half) - par30) < 1e-6)
+
+# 자기 일관성: 딜러 최적 행사의 헤지 옵션 가치(은행 기준) <= 고정 전략(콜 안 함 = 0, 콜일 하나에서 확정 콜 = 유럽형)
+sol30 = v_a[2]
+n_c = len(sol30.calls)
+fixed_o = []
+for k in range(n_c):
+    ex_k = [np.full(len(sol30.xs), j == k) for j in range(n_c)]
+    ok_, _, _ = cl._induct(h30, m, sol30.lgm, sol30.xs, sol30.grid, sol30.calls, sol30.call_idx, decide=False, exercise=ex_k)
+    fixed_o.append(float(np.interp(0.0, sol30.xs, ok_[0])))
+o_berm = cl._at0(sol30, "hedge")
+tol = 1e-7 * N
+c.ok(f"버뮤단 O {o_berm / N * 1e4:,.0f}bp <= 콜 안 함 0, 첫 콜일 확정 콜 {fixed_o[0] / N * 1e4:,.0f}bp, "
+     f"콜일별 유럽형 최소 {min(fixed_o) / N * 1e4:,.0f}bp", o_berm <= min(fixed_o + [0.0]) + tol)
+# 첫 콜일 확정 콜 O를 거꾸로 풀기(시뮬레이션 시점 포함 격자)와 t1에서 직접 가우스 적분(사다리꼴 +-10sd)으로 비교
+t1, kap = float(sol30.calls[0]), sol30.lgm.kappa
+z1 = float(sol30.lgm.zeta(t1)[0])
+yq = np.linspace(-10, 10, 4001)
+wq = np.exp(-0.5 * yq * yq)
+wq[[0, -1]] *= 0.5
+wq /= wq.sum()
+xq = sqrt(z1) * yq
+h1 = float(cl._h(t1, kap))
+numer1 = np.exp(h1 * xq + 0.5 * h1 * h1 * z1) / m.disc_for(cl.call_leg(h30)).df(t1)
+o_direct = float(wq @ ((cl.exercise_value(h30, m, int(sol30.call_idx[0]))
+                         - cl.underlying(h30, m, t1, xq, z1, kap, after=True)) / numer1))
+c.ok(f"첫 콜일 확정 콜 O: 거꾸로 풀기 {fixed_o[0] / N * 1e4:,.1f}bp vs 직접 적분 {o_direct / N * 1e4:,.1f}bp (5bp 이내)",
+     abs(fixed_o[0] - o_direct) < 5e-4 * N)
+
+# 콜 금지 기간 (L-094): 기념일이 월말 주말로 당겨지거나 첫 분기가 90일이어도 첫 콜일이 빠지지 않는다 (평가일과 무관한 구조)
+
+
+def krw_q(mat, first):
+    return Trade([Leg("KRW", 1e11, "receive", "fixed", 0.03, 4, "ACT/365", False, "local"),
+                  Leg("KRW", 1e11, "pay", "float", 0.0, 4, "ACT/365", False, "local")], mat, "IRS",
+                 call=CallSpec(first, 4, "bank"))
+
+
+for asof in (m.as_of, "2026-01-28", "2026-05-27", "2026-07-29"):
+    m_d = replace(m, as_of=asof)
+    _, i10 = cl.call_times(swap(0.04, 10.0, 1.0), m_d)
+    n5, n1 = len(cl.call_times(krw_q(5.0, 0.25), m_d)[0]), len(cl.call_times(krw_q(1.0, 0.25), m_d)[0])
+    c.ok(f"평가일 {asof}: USD 10NC1 첫 콜 순번 {i10[0]}·콜 {len(i10)}회, KRW 분기 NC3M 5년 {n5}회·1년 {n1}회 (0, 9, 19, 3)",
+         i10[0] == 0 and len(i10) == 9 and n5 == 19 and n1 == 3)
+_, i_stub = cl.call_times(swap(0.04, 2.5, 1.0), m)
+c.ok(f"앞 stub(2.5년 NC1 연 1회): 6개월 지급일은 콜일이 아니다 (첫 콜 순번 {i_stub[0]})", list(i_stub) == [1])
+
+# vega 캐시 (L-101): 같은 source·as_of라도 스왑션 변동성이 바뀌면 다시 푼다. 같은 입력이면 다시 풀지 않는다
+h3 = swap(0.04, 3.0, 1.0).mirrored()
+t3 = np.linspace(0, m.end_time(h3), 13)
+r_a = cl.vega_profile(h3, m, p, t3)
+m_v = replace(m, swpt={**m.swpt, "USD": {**m.swpt["USD"], "vol": np.asarray(m.swpt["USD"]["vol"], float) * 1.2}})
+r_b = cl.vega_profile(h3, m_v, p, t3)
+c.ok(f"스왑션 변동성 x1.2 (같은 source·as_of): 거래일 vega {r_a[1][0].sum() / 1e6:.4f} -> {r_b[1][0].sum() / 1e6:.4f}mn (달라짐)",
+     m_v.source == m.source and m_v.as_of == m.as_of and not np.allclose(r_a[1], r_b[1]))
+c.ok("같은 입력 두 번째 vega_profile은 다시 풀지 않는다 (같은 배열 객체)", cl.vega_profile(h3, m_v, p, t3)[1] is r_b[1])
+
+# 관리자 kappa p (L-111): 조정 단위 가치와 시장가 차이를 run과 같은 파라미터로 푼다 (짧은 거래)
+from linefee.pricing import _solve_leg, market_gap  # noqa: E402
+
+p3 = BankParams(n_paths=2000, rate_mean_reversion=0.03)
+ct3 = swap(0.04, 3.0, 1.0)
+h3p = market_hedge(ct3, m, dealer, p3)           # 화면 set_irs_par: 저장 파라미터로 맞춘 파 쿠폰
+par3 = h3p.mirrored()
+deal3 = build_deal(par3, corp, dealer, fee=10.0)
+side3, _ = _solve_leg(deal3)
+u_p = cl.unit_value(deal3.client_trade, side3, m, p3, hedge=deal3.hedge_trade)
+c.ok("fee_unit_pv(deal, m, p) = cl.unit_value(..., p, ...) (kappa 3%)", abs(fee_unit_pv(deal3, m, p3) / u_p - 1) < 1e-9)
+c.ok("fee_unit_pv의 p 기본값은 BankParams()와 같다 (기존 호출 호환)",
+     abs(fee_unit_pv(deal3, m) / fee_unit_pv(deal3, m, BankParams()) - 1) < 1e-12)
+gap3 = market_gap(par3, m, p3) * 1e4
+c.ok(f"그 p의 파 쿠폰 고객 거래: market_gap(..., p) {gap3:+.4f}bp = 0 (0.01bp 이내)", abs(gap3) < 0.01)
+
+# FVA 표준오차 (L-112): 콜러블 E[B]는 경로 평균이므로 FVA 경로 변동이 net_se에 들어간다 (KRW 5NC1 예금 BTB)
+dealer_krw = Counterparty("딜러(KRW 담보)", 0.2, BA_CVA_RW["금융기관(정부보증 금융 포함)"][0], 0.0, 0.6, CSA(vm=True, ccy="KRW"))
+dep5 = Trade([Leg("KRW", 1e11, "pay", "fixed", 0.04, 4, "ACT/365", True, "local")], 5.0, "IRS", call=CallSpec(1.0, 1, "bank"),
+             form="deposit")
+dep5 = replace(dep5, legs=[replace(dep5.legs[0], rate=round(next(l for l in market_hedge(dep5, m).legs
+                                                                   if l.kind in ("fixed", "zero")).rate, 6))])
+deal5 = build_deal(dep5, corp, dealer_krw, hedge=cl.deposit_hedge(dep5), fee=5.0)
+r_f = run(deal5, m, p)
+r_0 = run(deal5, m, replace(p, ftp_spread=0.0, ftp_spread_krw=0.0))
+c.ok(f"콜러블 예금: net_se {r_f.net_se / 1e8:.4f}억 >= 5 x (FTP 스프레드 0 run의 {r_0.net_se / 1e8:.5f}억)", r_f.net_se >= 5 * r_0.net_se)
 c.finish()

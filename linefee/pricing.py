@@ -82,13 +82,14 @@ def par_client(client_trade: Trade, m: MarketData) -> Trade:
     return market_hedge(client_trade, m).mirrored()
 
 
-def market_gap(client_trade: Trade, m: MarketData) -> float:
+def market_gap(client_trade: Trade, m: MarketData, p: BankParams | None = None) -> float:
     """고객 거래(라인피 전)의 시장가 대비 차이, Trade.favoured 단위 (통화스왑·IRS: 연 소수, FX: 원/외화 1단위).
 
-    양수 = 은행에 유리(이미 라인피처럼 받는 오프마켓). 콜러블은 콜 반영 가치 / 콜 반영 조정 단위 가치.
+    양수 = 은행에 유리(이미 라인피처럼 받는 오프마켓). 콜러블은 콜 반영 가치 / 콜 반영 조정 단위 가치이고,
+    옵션 모형은 run과 같은 파라미터 p로 푼다 (None이면 기본값. L-111).
     """
     if client_trade.call is not None:
-        p = BankParams()
+        p = p or BankParams()
         return cl.client_value_today(client_trade, m, p) / cl.unit_value(client_trade, "client", m, p)
     v0 = trade_value_today(client_trade, m)
     if client_trade.product == "IRS":
@@ -396,7 +397,10 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
     wd = disc * trap * sp
     if p.recognise_fba:    # 대칭 스프레드: FVA = s x int E[B] D dt, 선형이라 해석적으로
         fva = float(expected_b @ wd)
-        path_cost += fva
+        if callable_deal:   # 콜러블의 E[B]는 경로 평균이다: 경로별 FVA를 비용에 넣어 표준오차에 반영 (L-112)
+            path_cost += (unc - g[None, :]) @ wd
+        else:
+            path_cost += fva
     else:
         fva_path = np.maximum(b, 0) @ wd
         fva = float(fva_path.mean())
@@ -453,12 +457,15 @@ def bump(deal: Deal, delta: float) -> Deal:
     return replace(deal, client_trade=deal.client_trade.favoured("receive", delta))
 
 
-def fee_unit_pv(deal: Deal, m: MarketData) -> float:
-    """조정 단위 1(통화스왑·IRS: 금리 100%, FX 선도: 1원/외화 1단위)의 원화 현재가치."""
+def fee_unit_pv(deal: Deal, m: MarketData, p: BankParams | None = None) -> float:
+    """조정 단위 1(통화스왑·IRS: 금리 100%, FX 선도: 1원/외화 1단위)의 원화 현재가치.
+
+    콜러블의 옵션 모형은 run과 같은 파라미터 p로 푼다 (None이면 기본값. L-111).
+    """
     side, idx = _solve_leg(deal)
     tr = deal.hedge_trade if side == "hedge" else deal.client_trade
     if deal.hedge_trade.call is not None:
-        return cl.unit_value(deal.client_trade, side, m, BankParams(), hedge=deal.hedge_trade)
+        return cl.unit_value(deal.client_trade, side, m, p or BankParams(), hedge=deal.hedge_trade)
     if tr.product == "FXFWD":
         fx_leg = next(l for l in tr.legs if l.ccy != "KRW")
         k = next(l for l in tr.legs if l.ccy == "KRW")
@@ -474,11 +481,11 @@ BE_TOL_RATE = 1e-7     # 통화스왑·IRS: 0.001bp (연 소수) x 연금
 BE_TOL_FX = 1e-4       # FX 선도: 0.0001원/외화 1단위 x 외화 명목 x DF
 
 
-def breakeven_tol(deal: Deal, m: MarketData) -> float:
+def breakeven_tol(deal: Deal, m: MarketData, p: BankParams | None = None) -> float:
     """손익분기 허용오차 (원) = 조정 단위 가치 x (0.001bp 또는 0.0001원)."""
     side, _ = _solve_leg(deal)
     tr = deal.hedge_trade if side == "hedge" else deal.client_trade
-    return abs(fee_unit_pv(deal, m)) * (BE_TOL_FX if tr.product == "FXFWD" else BE_TOL_RATE)
+    return abs(fee_unit_pv(deal, m, p)) * (BE_TOL_FX if tr.product == "FXFWD" else BE_TOL_RATE)
 
 
 @dataclass
@@ -511,9 +518,9 @@ def breakeven(deal: Deal, m: MarketData, p: BankParams, base: Run | None = None,
     upfront 환산: upfront는 익스포저를 바꾸지 않으므로 지금 조건의 부족분(-순마진) 그대로.
     """
     base = base or run(deal, m, p)
-    unit = fee_unit_pv(deal, m)
+    unit = fee_unit_pv(deal, m, p)
     if tol_krw is None:
-        tol_krw = breakeven_tol(deal, m)
+        tol_krw = breakeven_tol(deal, m, p)
     runs = [(0.0, base)]
     d1 = -base.net / unit
     runs.append((d1, run(bump(deal, d1), m, p)))

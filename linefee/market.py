@@ -385,29 +385,71 @@ def _krw_fwd_swap(cd: Curve, expiry: float, tenor: float) -> float:
     return float((cd.df(expiry) - cd.df(expiry + tenor)) / np.sum(0.25 * cd.df(ts)))
 
 
-def load_swaptions(path: Path = SWPT_SNAPSHOT, krw_curve: Curve | None = None) -> dict:
+def _swpt_krw_csv() -> Path:
+    """로컬 KRW 스왑션 변동성 CSV 경로 (데이터 폴더: LINEFEE_DATA_DIR 또는 data/)."""
+    d = Path(os.environ["LINEFEE_DATA_DIR"]) if os.environ.get("LINEFEE_DATA_DIR") else Path(__file__).resolve().parent.parent / "data"
+    return d / "swaption_vol_KRW.csv"
+
+
+def swaption_files(path: Path = SWPT_SNAPSHOT) -> list[Path]:
+    """load_swaptions가 읽는 파일 목록 (스냅샷 JSON, 로컬 KRW CSV). 화면 캐시 키가 수정 시각을 볼 때 쓴다 (L-101)."""
+    return [path, _swpt_krw_csv()]
+
+
+def swaption_mtimes(path: Path = SWPT_SNAPSHOT) -> tuple:
+    """swaption_files의 수정 시각 (없으면 0.0)."""
+    return tuple(p.stat().st_mtime if p.exists() else 0.0 for p in swaption_files(path))
+
+
+def load_swaptions(path: Path = SWPT_SNAPSHOT, krw_curve: Curve | None = None, notes: list | None = None) -> dict:
     """통화 -> 스왑션 격자. USD: swaption_snapshot.json.
     KRW: 데이터 폴더(LINEFEE_DATA_DIR 또는 data/)의 swaption_vol_KRW.csv가 있으면 그것(정규, bp), 없으면 스냅샷의
-    KOFR 로그정규 변동성 x CD 선도 스왑금리 (krw_curve가 있을 때)."""
+    KOFR 로그정규 변동성 x CD 선도 스왑금리 (krw_curve가 있을 때).
+
+    파일이 깨졌으면 그 출처의 격자만 없는 것으로 두고 사유를 notes에 넣는다 (L-106). 다른 통화·비콜러블 계산은 막지 않는다.
+    """
+    notes = notes if notes is not None else []
     out = {}
-    snap = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    g = _swpt_grid(snap.get("USD", {}))
-    if g:
-        out["USD"] = g | {"source": f"{path.name} ({snap.get('as_of', '?')})"}
+
+    def fail(what: str, err: Exception):
+        notes.append(f"{what}을(를) 읽지 못해 그 스왑션 변동성 없이 진행합니다 (콜러블 계산 불가): {type(err).__name__}: {err}")
+
+    snap = {}
+    if path.exists():
+        try:
+            snap = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(snap, dict):
+                raise ValueError("최상위가 객체가 아닙니다")
+        except (OSError, ValueError) as e:     # JSONDecodeError는 ValueError
+            snap = {}
+            fail(path.name, e)
+    try:
+        if not isinstance(snap.get("USD", {}), dict):
+            raise TypeError("표가 {만기기간: bp} 형식이 아닙니다")
+        g = _swpt_grid(snap.get("USD", {}))
+        if g:
+            out["USD"] = g | {"source": f"{path.name} ({snap.get('as_of', '?')})"}
+    except (AttributeError, TypeError, ValueError) as e:
+        fail(f"{path.name}의 USD 표", e)
     if snap.get("KRW_lognormal") and krw_curve is not None:
-        pts = {}
-        for k, v in snap["KRW_lognormal"].items():
-            e, n = _split_swpt_key(k)
-            pts[k] = v / 100 * _krw_fwd_swap(krw_curve, expiry_years(e), float(n)) * 1e4
-        g = _swpt_grid(pts)
-        if g:
-            out["KRW"] = g | {"source": f"{path.name} ({snap.get('as_of', '?')}, KOFR %VOL x CD 선도)"}
-    d = Path(os.environ["LINEFEE_DATA_DIR"]) if os.environ.get("LINEFEE_DATA_DIR") else Path(__file__).resolve().parent.parent / "data"
-    krw = d / "swaption_vol_KRW.csv"
+        try:
+            pts = {}
+            for k, v in snap["KRW_lognormal"].items():
+                e, n = _split_swpt_key(k)
+                pts[k] = v / 100 * _krw_fwd_swap(krw_curve, expiry_years(e), float(n)) * 1e4
+            g = _swpt_grid(pts)
+            if g:
+                out["KRW"] = g | {"source": f"{path.name} ({snap.get('as_of', '?')}, KOFR %VOL x CD 선도)"}
+        except (AttributeError, TypeError, ValueError, KeyError) as e:
+            fail(f"{path.name}의 KRW 로그정규 표", e)
+    krw = _swpt_krw_csv()
     if krw.exists():
-        g = _swpt_grid(read_swpt_csv(krw))
-        if g:
-            out["KRW"] = g | {"source": krw.name}
+        try:
+            g = _swpt_grid(read_swpt_csv(krw))
+            if g:
+                out["KRW"] = g | {"source": krw.name}
+        except (OSError, ValueError, IndexError, UnicodeDecodeError) as e:
+            fail(krw.name, e)
     return out
 
 
@@ -610,7 +652,7 @@ def load(path: Path = SNAPSHOT) -> MarketData:
         missing=list(snap.get("missing", [])),
         short_end=bool(snap.get("fx_pts_USD")),
         notes=notes,
-        swpt=load_swaptions(krw_curve=cd),
+        swpt=load_swaptions(krw_curve=cd, notes=notes),
     )
 
 

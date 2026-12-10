@@ -14,7 +14,8 @@
     베이시스: 해당 통화 할인 스프레드 1bp 상승 시 가치 변화 (= 그 통화 다리의 PV01 합계)
     FX: 계산통화 대비 해당 통화 1% 상승 시 가치 변화
 집중도 위험계수는 1로 둔다. 이 거래의 PV01은 1억~2억원(USD 0.1~0.2mm) 수준이어서
-임계값(KRW 220, JPY 110 USD mm/bp)보다 훨씬 작다.
+임계값(원문 J.74~75: USD(regular, well-traded) 220, KRW(regular, less well-traded) 110, JPY(low volatility) 370 USD mm/bp)
+보다 훨씬 작다.
 """
 import numpy as np
 

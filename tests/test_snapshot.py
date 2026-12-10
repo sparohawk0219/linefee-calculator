@@ -1,5 +1,7 @@
 """스냅샷 필수 키·테너 검사 단정 (블룸버그 없이, 합성 스냅샷). python -m tests.test_snapshot"""
 import copy
+import json
+import os
 import sys
 
 from linefee.market import TICKERS, check_snapshot
@@ -85,4 +87,44 @@ if __name__ == "__main__":
                   and any("JPYKRW" in n for n in m.notes))
     except Exception as e:
         check(f"스왑포인트 키 없는 스냅샷 load ({type(e).__name__}: {e})", False)
+    print("깨진 스왑션 파일 (L-106)")
+    try:
+        import tempfile
+        from pathlib import Path
+
+        from linefee import market as mk
+        with tempfile.TemporaryDirectory() as d:
+            old_env = os.environ.get("LINEFEE_DATA_DIR")
+            os.environ["LINEFEE_DATA_DIR"] = d          # 로컬 KRW CSV 없는 빈 데이터 폴더
+            try:
+                real = mk.SWPT_SNAPSHOT.read_text(encoding="utf-8") if mk.SWPT_SNAPSHOT.exists() else "{}"
+                for label, text in (("2,000바이트로 자른 JSON", real[:2000]),
+                                    ("USD가 리스트인 JSON", json.dumps({"as_of": "2026-01-01", "USD": [1, 2, 3]})),
+                                    ("최상위가 리스트인 JSON", "[1, 2]")):
+                    p = Path(d) / "swaption_snapshot.json"
+                    p.write_text(text, encoding="utf-8")
+                    notes = []
+                    try:
+                        out = mk.load_swaptions(p, notes=notes)
+                    except Exception as e:
+                        out, notes = None, [f"예외 {type(e).__name__}"]
+                    check(f"{label}: 예외 없이 USD 없음 + 사유", out is not None and "USD" not in out
+                          and any("swaption_snapshot.json" in n for n in notes))
+                bad_csv = Path(d) / "swaption_vol_KRW.csv"
+                bad_csv.write_bytes(b"\xff\xfe\x00bad")
+                notes = []
+                try:
+                    out = mk.load_swaptions(Path(d) / "없음.json", notes=notes)
+                except Exception as e:
+                    out = None
+                check("깨진 KRW CSV: 예외 없이 KRW 없음 + 사유", out is not None and "KRW" not in out
+                      and any("swaption_vol_KRW.csv" in n for n in notes))
+                check("swaption_files: 스냅샷 JSON과 데이터 폴더 KRW CSV", mk.swaption_files()[1] == bad_csv)
+            finally:
+                if old_env is None:
+                    os.environ.pop("LINEFEE_DATA_DIR", None)
+                else:
+                    os.environ["LINEFEE_DATA_DIR"] = old_env
+    except Exception as e:
+        check(f"깨진 스왑션 파일 시험 ({type(e).__name__}: {e})", False)
     sys.exit(1 if FAILS else 0)

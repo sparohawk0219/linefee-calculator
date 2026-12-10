@@ -48,7 +48,7 @@ def _reload_engine_if_changed():
 _reload_engine_if_changed()
 
 from linefee.market import (LEGACY_SNAPSHOT, SNAPSHOT, fetch, load, load_legacy,  # noqa: E402  (다시 읽은 뒤 이름을 묶는다)
-                            snapshot_guide)
+                            snapshot_guide, swaption_mtimes)
 from linefee.bank_el import bank_el  # noqa: E402
 from linefee.engine import KAPPA_FLOOR, trade_value_today  # noqa: E402
 from linefee.pricing import (Run, annual_pnl, breakeven, fee_unit_pv, market_gap,  # noqa: E402
@@ -128,16 +128,17 @@ if not LEGACY_SNAPSHOT.exists():   # 회귀 기준 스냅샷이 없으면 그 �
 # 시장 데이터
 # ---------------------------------------------------------------------------
 @st.cache_resource
-def _load_market(source: str, engine_version: tuple, snapshot_mtime: float):
+def _load_market(source: str, engine_version: tuple, snapshot_mtime: float, swpt_mtimes: tuple = ()):
     # engine_version: 엔진 파일 수정 시각. 엔진이 바뀌면 키가 달라져 시장 객체도 새 클래스로 다시 만든다
     # snapshot_mtime: 스냅샷 파일 수정 시각. 앱 밖에서 스냅샷을 새로 받아도 키가 바뀌어 다시 읽는다
+    # swpt_mtimes: 스왑션 파일(swaption_snapshot.json, 데이터 폴더의 swaption_vol_KRW.csv) 수정 시각 (L-101)
     return load_legacy() if source == "legacy" else load()
 
 
 def get_market(source: str):
     path = LEGACY_SNAPSHOT if source == "legacy" else SNAPSHOT
     mtime = path.stat().st_mtime if path.exists() else 0.0
-    return _load_market(source, tuple(sorted(_engine_mtimes().items())), mtime)
+    return _load_market(source, tuple(sorted(_engine_mtimes().items())), mtime, swaption_mtimes())
 
 
 get_market.clear = _load_market.clear
@@ -838,9 +839,12 @@ def validate() -> list[str]:
     if client_trade.call is not None:
         ccy_c = client_trade.legs[0].ccy
         if ccy_c not in m.swpt:
-            errs.append(f"{ccy_c} 스왑션 변동성이 없어 콜러블을 계산할 수 없음")
+            why = [n for n in getattr(m, "notes", []) if "스왑션 변동성 없이" in n]   # 파일이 깨졌을 때의 사유 (L-106)
+            errs.append(f"{ccy_c} 스왑션 변동성이 없어 콜러블을 계산할 수 없음" + (f" ({' / '.join(why)})" if why else ""))
         if client_trade.call.first >= client_trade.maturity:
             errs.append("콜 금지 기간이 만기 이상: 콜일이 없음")
+        elif len(cl.call_times(client_trade, m)[0]) == 0:
+            errs.append("콜 금지 기간 뒤 콜 가능한 지급일이 없음 (콜 주기·콜 금지 기간을 확인하세요)")
     if hedge_trade and (hedge_trade.currencies != client_trade.currencies or hedge_trade.product != client_trade.product):
         errs.append("직접 입력 헤지의 상품·통화 쌍이 고객 거래와 다름: 같은 상품, 같은 두 통화여야 헤지가 고객 위험을 상쇄함 "
                     f"(고객 {'/'.join(sorted(client_trade.currencies))}, 헤지 {'/'.join(sorted(hedge_trade.currencies))})")
@@ -877,20 +881,22 @@ def size_warnings(trades: list, fee_bp_in: float) -> list[str]:
 
 
 def _callable_gap(trade: Trade) -> tuple[float, float]:
-    """콜러블 고객 거래의 (시장가 대비 차이, 콜 반영 가치). 계산이 무거워 입력이 같으면 다시 쓰지 않는다."""
-    key = repr((trade, m.source, m.as_of))
+    """콜러블 고객 거래의 (시장가 대비 차이, 콜 반영 가치). 계산이 무거워 입력이 같으면 다시 쓰지 않는다.
+
+    차이와 가치를 같은 저장 파라미터(params)로 푼다 (L-111). 키에 파라미터와 스왑션 파일 수정 시각이 들어간다.
+    """
+    key = repr((trade, m.source, m.as_of, params, swaption_mtimes()))
     cache = st.session_state.setdefault("_callable_gap", {})
     if key not in cache:
         cache.clear()
-        p0 = store.load_params()
-        cache[key] = (market_gap(trade, m), cl.client_value_today(trade, m, p0))
+        cache[key] = (market_gap(trade, m, params), cl.client_value_today(trade, m, params))
     return cache[key]
 
 
 def input_signature() -> str:
     """결과가 지금 입력으로 계산한 것인지 확인하는 서명."""
     snap = SNAPSHOT.stat().st_mtime if SNAPSHOT.exists() else 0.0   # 블룸버그에서 새로 받으면 바뀐다
-    return repr((st.session_state["market_src"], m.as_of, snap, client_trade, hedge_kind, hedge_trade, client, dealer,
+    return repr((st.session_state["market_src"], m.as_of, snap, swaption_mtimes(), client_trade, hedge_kind, hedge_trade, client, dealer,
                  loc_key, fee_in, upfront, params))
 
 
@@ -1074,7 +1080,7 @@ with left:
                                              fee=fee_delta(client_trade, fee_in), upfront_krw=upfront * OKU)))
             st.session_state["result"] = dict(deal=deal, base=base, be=be, zero=zero, be_running=be_running,
                                               hedge_kind=hedge_kind, loc=loc_key, fee=fee_delta(client_trade, fee_in),
-                                              upfront=upfront * OKU, unit_pv=fee_unit_pv(deal, m), is_fx=is_fx,
+                                              upfront=upfront * OKU, unit_pv=fee_unit_pv(deal, m, params), is_fx=is_fx,
                                               qu=QU, client_no_fee=client_trade, params=params, sig=sig,
                                               product_key=product, ccf=ccf_use, bank=bank_el(deal, m, base))
 

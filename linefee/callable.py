@@ -10,15 +10,23 @@
         H(t) = (1 - e^{-kt}) / k,   zeta(t) = int_0^t sigma(s)^2 e^{2ks} ds,  x(t) ~ N(0, zeta(t)) (수치재 측도에서 표류 없음)
         P(t,T|x) = P(0,T)/P(0,t) exp(-(H_T - H_t) x - (H_T^2 - H_t^2) zeta_t / 2)
         수치재 N(t,x) = exp(H_t x + H_t^2 zeta_t / 2) / P(0,t)
-    추정 커브는 같은 요인으로 움직인다 (베이시스 고정, 엔진과 같음). 콜일에서 거꾸로 풀어(격자 + Gauss-Hermite)
+    추정 커브는 같은 요인으로 움직인다 (베이시스 고정, 엔진과 같음). 콜일만으로 거꾸로 풀어
     옵션 가치 O(t, x) = 콜러블 가치 - 기초 스왑 가치와 딜러의 행사 영역을 구한다.
+        x는 수치재 측도에서 표류 없는 가우스라 콜일 t_{j+1} -> t_j 전이는 분산 zeta(t_{j+1}) - zeta(t_j)의 합성곱 한 번이다.
+        합성곱은 x 격자 값의 구간 선형 보간(격자 밖은 끝값)의 가우스 기대값을 해석식으로 구한다 (등간격 격자의 고정 커널).
+        시뮬레이션 시점 t (t_j < t < t_{j+1}) 값은 다음 콜일 t_{j+1}의 결정 직후 값(수치재로 나눈 값)에서
+        zeta(t_{j+1}) - zeta(t) 합성곱 한 번으로 얻는다 (콜일 사이 시점을 이어 붙이지 않으므로 보간 오차가 쌓이지 않는다).
+        x 격자 간격은 첫 콜일 표준편차 / X_PER_SD, 범위는 +-X_RANGE x sd(만기).
 
 노출 경로 연결
     노출 경로는 기존 시뮬레이션(과거 변동성)이다. 경로마다 헤지 기초 스왑 가치(엔진 값)와 같은 값을 주는 x^를 옵션 모형에서 찾아
     (기초 가치가 x에 단조), 그 x^에서 옵션 가치와 행사 여부를 읽는다. 경로 가치 = 엔진 기초 가치 + O(t, x^), 콜된 경로는 그 뒤 0.
     콜 판단은 콜일에 가장 가까운 시뮬레이션 시점에서 한다 (격자 간격 이내 근사).
 """
+import hashlib
+import math
 from dataclasses import dataclass, replace
+from functools import lru_cache
 
 import numpy as np
 
@@ -43,9 +51,17 @@ def _root(f, lo: float, hi: float, tol: float = 1e-9) -> float:
         if hi - lo < tol:
             break
     return (lo + hi) / 2
-NX = 241            # x 격자 점 수
-GH_N = 48           # Gauss-Hermite 점 수
+
+
+# 거꾸로 풀기 x 격자: 간격 = sd(첫 콜일) / X_PER_SD, 범위 +-X_RANGE x sd(만기), 점 수는 [X_MIN_POINTS, X_MAX_POINTS] (홀수)
+X_PER_SD = 10
+X_RANGE = 7.0
+X_MIN_POINTS = 241
+X_MAX_POINTS = 4001
+CONV_SD = 10.0      # 합성곱 커널을 전이 표준편차의 +-CONV_SD배에서 자른다 (밖의 가중치 < 1e-22)
+GH_N = 48           # Gauss-Hermite 점 수 (보정용 스왑션 가격)
 _GH_Y, _GH_W = np.polynomial.hermite.hermgauss(GH_N)
+_ERF = np.frompyfunc(math.erf, 1, 1)
 
 
 def _h(t, k: float):
@@ -115,13 +131,20 @@ def call_leg(trade: Trade):
 
 
 def call_times(trade: Trade, m: MarketData) -> tuple[np.ndarray, np.ndarray]:
-    """(콜일 시점, 그 다리 지급 순번). 시작일부터 first년 이후의 고정·제로 다리 지급일 중 연 freq회, 만기일 제외."""
+    """(콜일 시점, 그 다리 지급 순번). 시작일부터 first년 이후의 고정·제로 다리 지급일 중 연 freq회, 만기일 제외.
+
+    콜 금지 기간은 조정 전 지급일의 개월 수로 판정한다. 조정한 날짜(ACT/365 년)로 재면 기념일이 월말 주말로 당겨지거나(364일)
+    첫 분기가 90·91일일 때 첫 콜일이 빠진다. 일정(curves.schedule)은 조정 전 만기일에서 거꾸로 12/freq개월씩 잡으므로
+    i번째 지급일의 조정 전 날짜는 시작일 + (만기 개월 - (n - 1 - i) x 12/freq)개월이다. 앞 stub이 있어도 맞다
+    (지급 순번 (i+1)/freq로 세면 stub을 한 구간으로 세어 콜 금지 기간보다 먼저 콜일이 생긴다).
+    """
     leg = call_leg(trade)
     sc = m.schedule(trade, leg)
     step = max(int(round(leg.freq / max(trade.call.freq, 1))), 1)
-    t0 = sc.start[0]
-    idx = [i for i in range(len(sc.pay) - 1)
-           if (i + 1) % step == 0 and sc.pay[i] - t0 >= trade.call.first - 1e-6]
+    n = len(sc.pay)
+    months = int(round(trade.maturity * 12)) - (n - 1 - np.arange(n)) * (12 // leg.freq)
+    idx = [i for i in range(n - 1)
+           if (i + 1) % step == 0 and months[i] >= trade.call.first * 12 - 1e-6]
     return sc.pay[idx], np.array(idx, dtype=int)
 
 
@@ -199,13 +222,37 @@ def calibrate(trade: Trade, m: MarketData, kappa: float, times: np.ndarray) -> L
 # ---------------------------------------------------------------------------
 # 거꾸로 풀기
 # ---------------------------------------------------------------------------
+@lru_cache(maxsize=4096)
+def _kernel(s: float, dx: float, width: float) -> np.ndarray:
+    """간격 dx 격자의 삼각(hat) 기저 하나를 N(0, s^2)로 흐린 가중치 w[d], d = -W..W (격자 칸).
+
+    삼각 기저 = ((y + dx)^+ - 2 y^+ + (y - dx)^+) / dx 이고 E[(u + sZ)^+] = u Phi(u/s) + s phi(u/s) 이므로 해석식이다.
+    """
+    n = int(math.ceil(width * s / dx)) + 1
+    d = dx * np.arange(-n, n + 1, dtype=float)
+
+    def ramp(u):
+        z = u / s
+        cdf = 0.5 * (1.0 + _ERF(z / math.sqrt(2.0)).astype(float))
+        return u * cdf + s * np.exp(-0.5 * z * z) / math.sqrt(2 * math.pi)
+
+    w = (ramp(d + dx) - 2 * ramp(d) + ramp(d - dx)) / dx
+    w = np.maximum(w, 0.0)
+    return w / w.sum()
+
+
 def _conv(f: np.ndarray, xs: np.ndarray, dz: float) -> np.ndarray:
-    """E[f(x + sqrt(dz) Z)] (격자 선형 보간, 끝은 끝값)."""
+    """E[f~(x + sqrt(dz) Z)], f~ = 격자 값 f의 구간 선형 보간(격자 밖은 끝값). xs는 등간격.
+
+    보간 함수의 가우스 기대값을 해석식 커널로 정확히 구한다 (적분 점이 없다). 끝값 연장은 양끝을 커널 폭만큼 덧대어 처리한다.
+    """
     if dz <= 0:
         return f
-    sh = np.sqrt(2 * dz) * _GH_Y
-    vals = np.interp((xs[:, None] + sh[None, :]).ravel(), xs, f).reshape(len(xs), len(sh))
-    return vals @ _GH_W / np.sqrt(np.pi)
+    dx = float(xs[1] - xs[0])
+    w = _kernel(float(np.sqrt(dz)), dx, CONV_SD)
+    n = (len(w) - 1) // 2
+    fp = np.concatenate([np.full(n, f[0]), f, np.full(n, f[-1])])
+    return np.convolve(fp, w, mode="valid")
 
 
 @dataclass
@@ -222,34 +269,64 @@ class Solved:
 
 
 def _induct(trade: Trade, m: MarketData, lgm: Lgm, xs, grid, calls, call_idx, decide: bool, exercise=None):
-    """옵션 가치 O를 거꾸로 푼다. decide=True면 딜러(헤지 콜 보유자) 기준 행사 영역을 만들고, 아니면 주어진 영역을 따른다."""
+    """옵션 가치 O를 거꾸로 푼다. decide=True면 딜러(헤지 콜 보유자) 기준 행사 영역을 만들고, 아니면 주어진 영역을 따른다.
+
+    콜일만으로 푼다: 콜일 t_{j+1} -> t_j는 합성곱 한 번. grid의 다른 시점 t는 다음 콜일의 결정 직후 값에서 합성곱 한 번
+    (마지막 콜일 뒤는 0, 콜일과 같은 시점은 결정 직후 값). grid는 calls를 포함해야 하고 xs는 등간격이다.
+    """
     k = lgm.kappa
     disc = m.disc_for(call_leg(trade))
     zeta = lgm.zeta(grid)
     h = _h(grid, k)
     numer = np.exp(np.outer(h, xs) + 0.5 * (h**2 * zeta)[:, None]) / disc.df(grid)[:, None]
-    o_def = np.zeros(len(xs))                   # 수치재로 나눈 O
     out = np.zeros((len(grid), len(xs)))
     out_call = np.zeros((len(calls), len(xs)))
     ex_list = [None] * len(calls) if decide else exercise
-    call_at = {round(float(t), 10): j for j, t in enumerate(calls)}
-    for i in range(len(grid) - 1, -1, -1):
-        if i < len(grid) - 1:
-            o_def = _conv(o_def, xs, zeta[i + 1] - zeta[i])
-        j = call_at.get(round(float(grid[i]), 10))
-        if j is not None:
-            o = o_def * numer[i]
-            u_after = underlying(trade, m, grid[i], xs, zeta[i], k, after=True)
-            ex_v = exercise_value(trade, m, int(call_idx[j]))
-            if decide:
-                cont = u_after + o
-                holder_bank = trade.call.holder == "bank"
-                ex_list[j] = (ex_v > cont) if holder_bank else (cont > ex_v)
-            o = np.where(ex_list[j], ex_v - u_after, o)
-            out_call[j] = o
-            o_def = o / numer[i]
-        out[i] = o_def * numer[i]
+    if not len(calls):
+        return out, out_call, ex_list
+    g_round = np.round(np.asarray(grid, dtype=float), 10)
+    c_round = np.round(np.asarray(calls, dtype=float), 10)
+    gi = {float(t): i for i, t in enumerate(g_round)}
+    call_g = [gi[float(t)] for t in c_round]
+    after = [None] * len(calls)                 # 콜일 결정 직후 O / 수치재
+    for j in range(len(calls) - 1, -1, -1):
+        i = call_g[j]
+        if j == len(calls) - 1:
+            o = np.zeros(len(xs))
+        else:
+            o = _conv(after[j + 1], xs, zeta[call_g[j + 1]] - zeta[i]) * numer[i]
+        u_after = underlying(trade, m, grid[i], xs, zeta[i], k, after=True)
+        ex_v = exercise_value(trade, m, int(call_idx[j]))
+        if decide:
+            cont = u_after + o
+            holder_bank = trade.call.holder == "bank"
+            ex_list[j] = (ex_v > cont) if holder_bank else (cont > ex_v)
+        o = np.where(ex_list[j], ex_v - u_after, o)
+        out_call[j] = o
+        out[i] = o
+        after[j] = o / numer[i]
+    nxt = np.searchsorted(c_round, g_round, side="left")    # t 이상인 첫 콜일
+    is_call = set(call_g)
+    for i in range(len(grid)):
+        j = int(nxt[i])
+        if i in is_call or j >= len(calls):
+            continue
+        out[i] = _conv(after[j], xs, zeta[call_g[j]] - zeta[i]) * numer[i]
     return out, out_call, ex_list
+
+
+def x_grid(lgm: Lgm, calls: np.ndarray, end: float) -> np.ndarray:
+    """거꾸로 풀기 x 격자 (등간격, 0 포함). 간격 sd(첫 콜일) / X_PER_SD, 범위 +-X_RANGE x sd(만기)."""
+    sd_end = float(np.sqrt(max(lgm.zeta(end)[0], 1e-12)))
+    half = X_RANGE * sd_end
+    if len(calls):
+        sd1 = float(np.sqrt(max(lgm.zeta(calls[0])[0], 1e-24)))
+        n_half = int(math.ceil(half / (sd1 / X_PER_SD)))
+    else:
+        n_half = 0
+    n = min(max(2 * n_half + 1, X_MIN_POINTS), X_MAX_POINTS)
+    n += 1 - n % 2
+    return np.linspace(-half, half, n)
 
 
 def solve(client: Trade, hedge: Trade, m: MarketData, p: BankParams, sim_times: np.ndarray | None = None) -> Solved:
@@ -259,8 +336,7 @@ def solve(client: Trade, hedge: Trade, m: MarketData, p: BankParams, sim_times: 
     calls, call_idx = call_times(hedge, m)
     end = max(m.end_time(hedge), m.end_time(client))
     lgm = calibrate(hedge, m, kappa, calls) if len(calls) else Lgm(kappa, np.array([0.0, end]), np.array([0.0]))
-    sd = float(np.sqrt(max(lgm.zeta(end)[0], 1e-12)))
-    xs = np.linspace(-7 * sd, 7 * sd, NX)
+    xs = x_grid(lgm, calls, end)
     if sim_times is None:   # 시뮬레이션과 같은 격자 (engine.simulate: 간격 dt 이하, 구간 min_steps 이상) -> 거래일 가치가 run과 같다
         n = max(int(np.ceil(end / p.dt - 1e-9)), p.min_steps)
         sim_times = np.linspace(0.0, end, n + 1)
@@ -418,6 +494,28 @@ VEGA_BUMP = 0.01     # 변동성 상대 1% (SIMM vega 위험 노출 = sigma x dV
 _VEGA_CACHE: dict = {}
 
 
+def _curve_bytes(c) -> bytes:
+    """커브 노드 값 (Curve: 시점·로그 할인계수, ProductCurve: 구성 커브)."""
+    if hasattr(c, "logdf"):
+        return np.asarray(c.times, float).tobytes() + np.asarray(c.logdf, float).tobytes()
+    return b"|".join(_curve_bytes(getattr(c, k)) for k in ("a", "b", "c"))
+
+
+def _vega_key(hedge: Trade, m: MarketData, p: BankParams, times: np.ndarray) -> str:
+    """vega_profile 캐시 키: 헤지, 평가일·출처, 그 통화 스왑션 격자 내용, 할인·추정 커브 노드 값, 풀이에 쓰는 kappa, 시점."""
+    ccy = call_leg(hedge).ccy
+    hsh = hashlib.sha1()
+    g = m.swpt.get(ccy) or {}
+    for k in ("exp", "ten", "vol"):
+        hsh.update(np.asarray(g.get(k, []), float).tobytes())
+    for leg in hedge.legs:
+        hsh.update(_curve_bytes(m.disc_for(leg)))
+        if leg.kind == "float":
+            hsh.update(_curve_bytes(m.proj[leg.ccy]))
+    kappa = rate_kappas(m, [ccy], p, local=True)[ccy]
+    return repr((hedge, m.source, m.as_of, hsh.hexdigest(), float(kappa), tuple(np.round(times, 10))))
+
+
 def vega_profile(hedge: Trade, m: MarketData, p: BankParams, times: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """(콜일, 시점 x 콜일 vega 위험 노출). 은행 기준 헤지 가치, 통화 단위, 선도 경로(x = 0)에서 콜 전 조건부.
 
@@ -425,9 +523,11 @@ def vega_profile(hedge: Trade, m: MarketData, p: BankParams, times: np.ndarray) 
     시점별 가치 변화 / 1%를 구한다. SIMM IR vega는 만기(= 콜일 - t) vertex로 나눈다 (regcap.simm_im).
     같은 헤지·시장·격자면 다시 계산하지 않는다 (손익분기 반복에서 헤지는 그대로).
     """
-    key = repr((hedge, m.source, m.as_of, p.rate_mean_reversion, tuple(np.round(times, 10))))
-    if key in _VEGA_CACHE:
-        return _VEGA_CACHE[key]
+    global _VEGA_CACHE
+    key = _vega_key(hedge, m, p, times)
+    hit = _VEGA_CACHE.get(key)
+    if hit is not None:
+        return hit
     sol = solve(hedge.mirrored(), hedge, m, p, times)
     calls, idx = sol.calls, sol.call_idx
     gi = {round(float(t), 10): i for i, t in enumerate(sol.grid)}
@@ -442,7 +542,6 @@ def vega_profile(hedge: Trade, m: MarketData, p: BankParams, times: np.ndarray) 
         oh, _, _ = _induct(hedge, m, lg, sol.xs, sol.grid, calls, idx, decide=True)
         bumped = np.array([np.interp(0.0, sol.xs, oh[g]) if g is not None else 0.0 for g in rows])
         vr[:, k] = np.where(times < calls[k] - 1e-9, (bumped - base) / VEGA_BUMP, 0.0)
-    _VEGA_CACHE.clear()
-    _VEGA_CACHE[key] = (calls, vr)
+    _VEGA_CACHE = {key: (calls, vr)}      # 한 번의 대입으로 바꿔 끼운다 (세션 스레드가 반쯤 지운 dict를 보지 않는다)
     return calls, vr
 
