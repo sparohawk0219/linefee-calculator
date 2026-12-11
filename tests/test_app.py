@@ -364,11 +364,10 @@ def test_bond_collateral():
     at.selectbox(key="adm_m_coll").set_value("채권").run()
     button(at, "추가·수정").click().run()
     check("CSA 없음 + 채권은 거부", any("채권 담보는 CSA가 VM 또는 VM+IM일 때만" in e.value for e in at.error))
-    # (b) 사이드바 두 파라미터
-    check("채권 파라미터 기본값 (차감률 4%, 스프레드 0bp)", num(at, "채권 VM 담보차감률 (%)").value == 4.0
-          and num(at, "채권 담보 조달 스프레드 (bp)").value == 0.0)
+    # (b) 사이드바 채권 VM 담보차감률
+    check("채권 VM 담보차감률 기본 0%, 조달 스프레드 칸은 없다", num(at, "채권 VM 담보차감률 (%)").value == 0.0
+          and not any("채권 담보 조달" in w.label for w in at.number_input))
     num(at, "채권 VM 담보차감률 (%)").set_value(5.0).run()
-    num(at, "채권 담보 조달 스프레드 (bp)").set_value(10.0).run()
     button(at, "저장").click().run()
     hdr = (Path(DATA_DIR) / "counterparties.csv").read_text(encoding="utf-8-sig").splitlines()
     cols = hdr[0].split(",")
@@ -376,13 +375,11 @@ def test_bond_collateral():
           and any(l.startswith("보험사 H,") and l.endswith(",채권") for l in hdr[1:]))
     from ui import store
     sp = store.load_params()
-    check("채권 파라미터 저장·다시 읽기 (5%, 10bp)", abs(sp.bond_vm_haircut - 0.05) < 1e-12
-          and abs(sp.bond_funding_spread - 0.0010) < 1e-12)
+    check("채권 담보차감률 저장·다시 읽기 (5%)", abs(sp.bond_vm_haircut - 0.05) < 1e-12)
     fresh = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "app.py"), default_timeout=600)
     fresh.secrets["admin_password"] = ADMIN_PW
     fresh = login(fresh.run())
-    check("새 세션 사이드바에 저장한 값", num(fresh, "채권 VM 담보차감률 (%)").value == 5.0
-          and num(fresh, "채권 담보 조달 스프레드 (bp)").value == 10.0)
+    check("새 세션 사이드바에 저장한 값", num(fresh, "채권 VM 담보차감률 (%)").value == 5.0)
     fresh.selectbox(key="adm_m_pick").set_value("보험사 H").run()
     check("보험사 H를 고르면 VM 담보 종류가 채권으로 채워진다", fresh.selectbox(key="adm_m_coll").value == "채권")
     # (c) 임시 마스터의 채권 고객으로 계산
@@ -395,13 +392,19 @@ def test_bond_collateral():
     check("고객 캡션 'CSA: VM (채권 담보)'", any(c.value == "CSA: VM (채권 담보)" for c in at.caption))
     res = calc(at)
     r = res["base"]
-    check("계산에 채권 CSA·저장한 파라미터", res["deal"].client.csa.vm_collateral == "bond"
-          and abs(r.params.bond_funding_spread - 0.0010) < 1e-12)
-    check("결과 비용에 'FVA (채권 담보)' (양수, 10bp)", r.costs.get("FVA (채권 담보)", 0.0) > 0)
-    check("손익 내역 표에 '(-) FVA (채권 담보)'", any("(-) FVA (채권 담보)" in list(d.value.get("항목", []))
-                                                  for d in at.dataframe if hasattr(d.value, "get")))
-    check("파라미터 요약에 채권 두 값", any("채권 VM 담보차감률 5.0%" in c.value and "채권 담보 조달 스프레드 10bp" in c.value
-                                     for c in at.caption))
+    check("계산에 채권 CSA·저장한 차감률", res["deal"].client.csa.vm_collateral == "bond"
+          and abs(r.params.bond_vm_haircut - 0.05) < 1e-12)
+    check("채권 고객: E/L 없음, 채권 전용 비용 항목 없음", "E/L (고객)" not in r.costs
+          and not any("채권" in k for k in r.costs))
+    from dataclasses import replace as _rep
+    from linefee.market import load as _load
+    from linefee.pricing import run as _run
+    from linefee.trade import CSA as _CSA
+    d = res["deal"]
+    ru = _run(_rep(d, client=_rep(d.client, csa=_CSA())), _load(), r.params)
+    check("화면 계산의 FVA (조달) = 같은 거래 무담보 고객 (조달은 무담보와 같음)",
+          r.costs["FVA (조달)"] == ru.costs["FVA (조달)"])
+    check("파라미터 요약에 채권 VM 담보차감률", any("채권 VM 담보차감률 5.0%" in c.value for c in at.caption))
 
 
 def test_validate_params():

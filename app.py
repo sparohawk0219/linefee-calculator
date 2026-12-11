@@ -629,12 +629,9 @@ with st.sidebar:
                                     key="adm_im_spread")
         bond_h = st.number_input("채권 VM 담보차감률 (%)", value=round(sp.bond_vm_haircut * 100, 6), min_value=0.0,
                                  max_value=99.9, step=0.5, key="adm_bond_haircut",
-                                 help="마스터 VM 담보 종류가 채권인 상대(M37): 받은 채권 (1 - h), 낸 채권 (1 + h)로 보고 "
-                                      "SA-CCR RC = max(h x |시가| - NICA, 0). 기본 4% (받은 IM과 같음)")
-        bond_sp = st.number_input("채권 담보 조달 스프레드 (bp)", value=round(sp.bond_funding_spread * 1e4, 6), step=1.0,
-                                  key="adm_bond_spread",
-                                  help="채권 VM 담보 상대(M37)의 시가는 조달 필요액에 들어가고 이 스프레드로 FVA를 붙인다 "
-                                       "('FVA (채권 담보)'). 기본 0 = FTP 0")
+                                 help="마스터 VM 담보 종류가 채권인 상대(M37)의 SA-CCR 추가 차감률. 0보다 크면 받은 채권 (1 - h), "
+                                      "낸 채권 (1 + h)로 보고 RC = max(h x |시가| - NICA, 0). 기본 0 = 현금 VM과 같음 "
+                                      "(CSA 적격담보 금액에 차감률이 이미 반영). 조달(FVA)은 무담보 상대와 같다")
         op_bic = st.number_input("운영위험 BI 한계계수 BIC (%)", value=round(sp.op_risk_bic * 100, 6), min_value=0.0,
                                  step=1.0, key="adm_op_bic",
                                  help="신 표준방법: 첫날 이익이 영업지수(BI)를 3년간 첫날 이익/3씩 올린다고 보고, "
@@ -668,7 +665,7 @@ with st.sidebar:
             ftp_spread=ftp / 1e4, ftp_spread_krw=ftp_krw / 1e4, kva_funding_spread=kva_sp / 1e4,
             kva_funding="krw_irs" if kva_curve.startswith("원화 IRS") else "krw_ccs", recognise_fba=fba,
             ba_cva_marginal_factor=marginal, im_funding_spread=im_spread / 1e4, op_risk_bic=op_bic / 100,
-            bond_vm_haircut=bond_h / 100, bond_funding_spread=bond_sp / 1e4,
+            bond_vm_haircut=bond_h / 100,
             op_risk_ilm=op_ilm, processing_cost_krw=proc_cost, rate_vol_scale=vol_scale,
             rate_mean_reversion=kappa, n_paths=n_paths)
 
@@ -799,7 +796,8 @@ if admin:
                      help="ISDA CSA 적격담보 통화. 빈 칸이면 USD (FVA 조달 스프레드 선택에 쓴다)")
         e1, _e2, _e3 = st.columns(3)
         e1.selectbox("VM 담보 종류", store.VM_COLLATERALS, key="adm_m_coll",
-                     help="ISDA CSA 적격담보 종류. 채권이면 SA-CCR 담보차감률과 채권 담보 조달 스프레드를 쓴다 (M37). "
+                     help="ISDA CSA 적격담보 종류. 채권이면 신용(SA-CCR·CVA)은 담보로 인정하고(관리자 차감률), 조달(FVA)은 "
+                          "무담보와 같다(받은 채권은 레포 조달 불가, M37). "
                           "CSA가 VM 또는 VM+IM일 때만. 현금은 빈 칸으로 저장")
         st.checkbox("딜러 라인 (헤지 딜러로 쓴다)", key="adm_m_dealer")
         b1, b2, b3, b4 = st.columns(4)
@@ -1348,8 +1346,8 @@ def render_result(res: dict):
             f"FTP USD {rp.ftp_spread * 1e4:.0f}bp / KRW {rp.ftp_spread_krw * 1e4:.0f}bp, IM 조달 스프레드 {rp.im_funding_spread * 1e4:.0f}bp, "
             f"FBA {'인정' if rp.recognise_fba else '불인정'}, 운영위험 BIC {rp.op_risk_bic:.0%} x ILM {rp.op_risk_ilm:g} / {rp.op_risk_years}년, "
             f"건당 처리 비용 {rp.processing_cost_krw:,.0f}원"
-            + (f", 채권 VM 담보차감률 {rp.bond_vm_haircut:.1%}, 채권 담보 조달 스프레드 {rp.bond_funding_spread * 1e4:.0f}bp (M37)"
-               if r.ftp_bond is not None else ""))
+            + (f", 채권 VM 담보차감률 {rp.bond_vm_haircut:.1%} (조달은 무담보와 같음, M37)"
+               if "bond" in (deal.client.csa.vm_collateral, deal.dealer.csa.vm_collateral) else ""))
         st.caption(f"몬테카를로 표준오차: 자본비용 반영 손익 ±{r.net_se / OKU:,.2f}억 (±{abs(conv(r.net_se)):.2f} {UL}), "
                    f"경로 {rp.n_paths:,}개 (대조 난수). 손익분기는 라인피가 고객 익스포저나 딜러 VM을 바꾸므로 같은 난수로 "
                    "다시 계산해 찾았다. "

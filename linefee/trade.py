@@ -133,8 +133,8 @@ class CSA:
     im_haircut: float = 0.04     # 받은 IM(채권) 담보차감률 (NICA에 반영)
     ccy: str = "USD"             # VM 담보 통화 (조달 스프레드 선택)
     ccp: bool = False            # 적격 CCP: 은행이 IM 일방 납부(VaR 근사), CVA 자본 면제, 신용 RW 2%
-    vm_collateral: str = "cash"  # VM 담보 종류 (M37): "cash" 현금 | "bond" 채권 (양방향 채권, 받은 (1-h)·낸 (1+h))
-    vm_haircut: float | None = None   # 채권 VM 담보차감률 h. None이면 BankParams.bond_vm_haircut
+    vm_collateral: str = "cash"  # VM 담보 종류 (M37): "cash" 현금 | "bond" 채권 (신용은 담보 인정, 조달은 무담보와 같음)
+    vm_haircut: float | None = None   # 채권 VM 추가 담보차감률 h (SA-CCR). None이면 BankParams.bond_vm_haircut
 
     def __post_init__(self):
         if self.vm_collateral not in VM_COLLATERAL_KINDS:
@@ -186,8 +186,8 @@ class BankParams:
     ba_cva_ds: float = 0.65
     ba_cva_alpha: float = 1.4
     im_funding_spread: float = 0.0       # 낸 IM 조달 비용 (MVA)
-    bond_vm_haircut: float = 0.04        # 채권 VM 담보차감률 h (M37): SA-CCR RC = max(h|V| - NICA, 0). 상대별 CSA.vm_haircut이 우선
-    bond_funding_spread: float = 0.0     # 채권 VM 담보 상대 몫 조달 필요액의 조달 스프레드 (M37, 기본 0 = FTP 0)
+    bond_vm_haircut: float = 0.0         # 채권 VM 추가 담보차감률 h (M37): h > 0이면 SA-CCR RC = max(h|V| - NICA, 0).
+                                         # 기본 0 = 현금 VM과 같음 (CSA 적격담보 금액이 이미 차감률 반영). 상대별 CSA.vm_haircut이 우선
     # 운영위험 자본 (신 표준방법 근사, M28): 첫날 이익 D가 영업지수 BI의 금융 요소에 op_risk_years년 동안 D / op_risk_years씩 들어간다.
     # 추가 운영위험 자본 = BI 한계계수(BIC) x ILM x D / op_risk_years. KVA에 (h - r)로 반영 ("KVA (운영위험)")
     op_risk_bic: float = 0.15            # BI 한계계수 (신 표준방법 BIC 구간 계수. 기본 15%, 0이면 미반영)

@@ -1,4 +1,4 @@
-"""채권 VM 담보 (M37) 단정: SA-CCR 담보차감률, 채권 담보 조달 스프레드, 연도별 손익. 스냅샷 필요.
+"""채권 VM 담보 (M37) 단정: 신용은 담보 인정(SA-CCR 담보차감률, 기본 0), 조달은 무담보와 같음. 스냅샷 필요.
 
 python -m tests.test_bond_csa
 스냅샷 날짜에 묶인 절대값은 단정하지 않는다 (손계산·같은 난수의 독립 계산·대칭으로 단정).
@@ -92,75 +92,70 @@ def engine_checks(m):
     dealer = Counterparty("헤지 딜러", 0.20, BA_CVA_RW[FIN][0], 0.0003, 0.6, CSA(vm=True, im=True))
     cash = Counterparty("보험사 H", 0.30, BA_CVA_RW[FIN][0], 0.0005, 0.6, CSA(vm=True))
     bond = replace(cash, csa=CSA(vm=True, vm_collateral="bond"))
-    d_cash, d_bond = deal_for(m, cash, dealer), deal_for(m, bond, dealer)
+    unsec = replace(cash, csa=CSA())
+    d_cash, d_bond, d_unsec = deal_for(m, cash, dealer), deal_for(m, bond, dealer), deal_for(m, unsec, dealer)
+    c.ok("다리 할인: 채권 = 현금 VM (M24), 통화스왑 무담보도 같은 USD 담보 커브",
+         [l.discount for l in d_bond.client_trade.legs] == [l.discount for l in d_cash.client_trade.legs]
+         == [l.discount for l in d_unsec.client_trade.legs] == ["csa", "csa"])
+    c.ok("기본 채권 VM 담보차감률 0", BankParams().bond_vm_haircut == 0.0)
 
-    print("B3 거래일 노드: 신용 자본[0] = 1.4 (h|V(0)| + AddOn(0)) x RW x 13%")
-    rb = run(d_bond, m, p)
-    addon0 = FX_SF * 1e8 * m.spot["USD"] * 1.5 * np.sqrt(10 / 250)
-    want = 1.4 * (H * abs(rb.v0_client) + addon0) * 0.30 * p.capital_ratio
-    got = rb.capital["고객 신용"][0]
-    c.ok("채권 고객 신용 자본[0] (승수 1)", rel(got, want) < 1e-9, f"{got:,.0f} / {want:,.0f}, 상대 {rel(got, want):.1e}")
-    rc_ = run(d_cash, m, p)
-    want_c = 1.4 * addon0 * 0.30 * p.capital_ratio
-    c.ok("현금 고객 신용 자본[0] = 1.4 AddOn(0) x RW x 13% (RC 0)", rel(rc_.capital["고객 신용"][0], want_c) < 1e-9)
-    c.ok("채권 고객의 신용·CVA 자본이 현금보다 크다 (RC = h|V|)",
-         rb.costs["KVA (고객 신용)"] > rc_.costs["KVA (고객 신용)"]
-         and rb.costs["KVA (고객 CVA)"] > rc_.costs["KVA (고객 CVA)"])
-
-    print("B4 스프레드 0: 현금 VM과 조달·첫날 가치 비트 동일, FVA (채권 담보) = 0")
+    print("B3 신용: h = 0(기본)이면 현금 VM과 비트 동일, h = 4%면 신용 자본[0] = 1.4 (h|V(0)| + AddOn(0)) x RW x 13%")
     for fba in (True, False):
         pp = replace(p, recognise_fba=fba)
-        rb0, rc0 = run(d_bond, m, pp), run(d_cash, m, pp)
-        tag = "FBA 인정" if fba else "FBA 불인정"
-        c.ok(f"{tag}: FVA (조달) 비트 동일", rb0.costs["FVA (조달)"] == rc0.costs["FVA (조달)"],
-             f"{rb0.costs['FVA (조달)']:,.2f}")
-        c.ok(f"{tag}: FVA (채권 담보) = 0 (키는 있음)", rb0.costs.get("FVA (채권 담보)") == 0.0)
-        c.ok(f"{tag}: 현금 고객에는 FVA (채권 담보) 키가 없다, Run 채권 필드 None",
-             "FVA (채권 담보)" not in rc0.costs and rc0.ftp_bond is None and rc0.fund_bond_expected is None)
-        c.ok(f"{tag}: v0·조달 필요액 비트 동일", rb0.v0_client == rc0.v0_client and rb0.v0_hedge == rc0.v0_hedge
-             and np.array_equal(rb0.fund_expected, rc0.fund_expected) and np.array_equal(rb0.fund_need, rc0.fund_need))
-    c.ok("다리 할인도 현금 VM과 같다 (M24)", [l.discount for l in d_bond.client_trade.legs]
-         == [l.discount for l in d_cash.client_trade.legs] == ["csa", "csa"])
+        rb, rc_ = run(d_bond, m, pp), run(d_cash, m, pp)
+        same = all(np.array_equal(rb.capital[k], rc_.capital[k]) for k in rc_.capital) and rb.capital.keys() == rc_.capital.keys()
+        c.ok(f"FBA {'인정' if fba else '불인정'}: h = 0 신용·CVA 자본 경로, KVA 항목, 미수에 묶인 자본 = 현금 VM (비트 동일)",
+             same and all(rb.costs[k] == rc_.costs[k] for k in rc_.costs if k.startswith("KVA"))
+             and np.array_equal(rb.tied_capital, rc_.tied_capital))
+        c.ok(f"FBA {'인정' if fba else '불인정'}: 채권 고객은 E/L 없음 (현금 VM처럼)", "E/L (고객)" not in rb.costs)
+    r4 = run(d_bond, m, replace(p, bond_vm_haircut=H))
+    addon0 = FX_SF * 1e8 * m.spot["USD"] * 1.5 * np.sqrt(10 / 250)
+    want = 1.4 * (H * abs(r4.v0_client) + addon0) * 0.30 * p.capital_ratio
+    got = r4.capital["고객 신용"][0]
+    c.ok("h = 4%: 채권 고객 신용 자본[0] (승수 1)", rel(got, want) < 1e-9, f"{got:,.0f} / {want:,.0f}, 상대 {rel(got, want):.1e}")
+    rc0 = run(d_cash, m, p)
+    c.ok("현금 고객 신용 자본[0] = 1.4 AddOn(0) x RW x 13% (RC 0)",
+         rel(rc0.capital["고객 신용"][0], 1.4 * addon0 * 0.30 * p.capital_ratio) < 1e-9)
+    c.ok("h = 4%면 신용·CVA KVA가 h = 0보다 크다", r4.costs["KVA (고객 신용)"] > rc0.costs["KVA (고객 신용)"]
+         and r4.costs["KVA (고객 CVA)"] > rc0.costs["KVA (고객 CVA)"])
 
-    print("B5 스프레드 10bp, FBA 인정: 10bp x sum 선도가치(고객) x D x 사다리꼴")
-    p10 = replace(p, bond_funding_spread=0.0010)
-    r10 = run(d_bond, m, p10)
-    fwd = trade_forward_value(d_bond.client_trade, m, r10.times)
-    want = float((fwd * m.disc["KRW"].df(r10.times) * trap(r10.times)).sum() * 0.0010)
-    got = r10.costs["FVA (채권 담보)"]
-    c.ok("FVA (채권 담보) 해석적", rel(got, want) < 1e-9, f"{got:,.2f} / {want:,.2f}")
-    c.ok("FVA (조달)은 스프레드 0과 같다", r10.costs["FVA (조달)"] == rb.costs["FVA (조달)"])
-    c.ok("순마진 차이 = FVA (채권 담보)", rel(rb.net - r10.net, got) < 1e-6)
+    print("B4 조달: 채권 VM 고객 = 같은 거래의 무담보 고객 (FVA·조달 필요·연도별 손익 비트 동일)")
+    for fba in (True, False):
+        pp = replace(p, recognise_fba=fba)
+        for h in (0.0, H):
+            rb, ru = run(d_bond, m, replace(pp, bond_vm_haircut=h)), run(d_unsec, m, pp)
+            tag = f"FBA {'인정' if fba else '불인정'}, h {h:.0%}"
+            c.ok(f"{tag}: FVA (조달) 비트 동일", rb.costs["FVA (조달)"] == ru.costs["FVA (조달)"],
+                 f"{rb.costs['FVA (조달)']:,.2f}")
+            c.ok(f"{tag}: 조달 필요 E[B]·E[max(B,0)]·E[max(-B,0)]·스프레드 비트 동일",
+                 np.array_equal(rb.fund_expected, ru.fund_expected) and np.array_equal(rb.fund_need, ru.fund_need)
+                 and np.array_equal(rb.fund_surplus, ru.fund_surplus) and rb.ftp == ru.ftp)
+            c.ok(f"{tag}: 연도별 손익 FVA 비용 비트 동일", [x["FVA 비용"] for x in annual_pnl(rb)]
+                 == [x["FVA 비용"] for x in annual_pnl(ru)])
+            c.ok(f"{tag}: 채권 전용 비용 항목 없음", not any("채권" in k for k in rb.costs))
+        c.ok(f"FBA {'인정' if fba else '불인정'}: v0 = 현금 VM", rb.v0_client == run(d_cash, m, pp).v0_client)
+    rb, rc_ = run(d_bond, m, p), run(d_cash, m, p)
+    c.ok("채권 VM 고객의 FVA는 현금 VM보다 크다 (고객 시가 > 0이 조달 필요에 들어감)",
+         rb.costs["FVA (조달)"] > rc_.costs["FVA (조달)"])
 
-    print("B6 스프레드 10bp, FBA 불인정: 평균 max(V 경로, 0) @ (D x 사다리꼴 x 10bp), 20bp = 2 x 10bp")
-    pn10 = replace(p10, recognise_fba=False)
-    rn10 = run(d_bond, m, pn10)
-    rn20 = run(d_bond, m, replace(pn10, bond_funding_spread=0.0020))
+    print("B5 FBA 인정: FVA = s x sum (선도가치(고객) - G) x D x 사다리꼴 (해석적, 독립 계산)")
+    from linefee.engine import remaining_value_ratio
+    from linefee.pricing import _solve_leg
+    side, idx = _solve_leg(d_bond)
+    tr = d_bond.client_trade
+    g = (rb.v0_client + rb.v0_hedge) * remaining_value_ratio(tr.legs[idx], tr, m, rb.times)
+    fwd = trade_forward_value(tr, m, rb.times)
+    want = float(((fwd - g) * m.disc["KRW"].df(rb.times) * trap(rb.times)).sum() * p.ftp_for("USD"))
+    c.ok("FVA (조달)", rel(rb.costs["FVA (조달)"], want) < 1e-9, f"{rb.costs['FVA (조달)']:,.2f} / {want:,.2f}")
+
+    print("B6 FBA 불인정: FVA = 평균 max(V_고객 경로 - G, 0) @ (D x 사다리꼴 x s) (같은 시드 독립 시뮬레이션)")
+    pn = replace(p, recognise_fba=False)
+    rn = run(d_bond, m, pn)
     ends = [m.end_time(t) for t in (d_bond.client_trade, d_bond.hedge_trade)]
-    s = simulate(m, d_bond.client_trade.currencies | d_bond.hedge_trade.currencies, max(ends), pn10)
-    v = trade_value_paths(d_bond.client_trade, m, s)
-    want = float((np.maximum(v, 0) @ (m.disc["KRW"].df(s.times) * trap(s.times) * 0.0010)).mean())
-    got = rn10.costs["FVA (채권 담보)"]
-    c.ok("FVA (채권 담보) 시뮬레이션 (같은 시드)", rel(got, want) < 1e-9, f"{got:,.2f} / {want:,.2f}")
-    c.ok("20bp = 2 x 10bp", rel(rn20.costs["FVA (채권 담보)"], 2 * got) < 1e-9)
-    c.ok("불인정 >= 인정 (양수 부분만)", got >= r10.costs["FVA (채권 담보)"] - 1e-6)
-
-    print("B7 연도별 손익: FVA 비용 합 - 현금 몫 = 채권 몫 구간 합 x 스프레드")
-    for rr, tag in ((r10, "인정"), (rn10, "불인정")):
-        t, dt = rr.times, np.diff(rr.times)
-        b = rr.fund_expected if rr.params.recognise_fba else rr.fund_need
-        bb = rr.fund_bond_expected if rr.params.recognise_fba else rr.fund_bond_need
-        cash_part = float(((b[:-1] + b[1:]) / 2 * dt * rr.ftp).sum())
-        bond_part = float(((bb[:-1] + bb[1:]) / 2 * dt).sum() * 0.0010)
-        tot = -sum(row["FVA 비용"] for row in annual_pnl(rr))
-        c.ok(f"FBA {tag}: 채권 몫", rel(tot - cash_part, bond_part) < 1e-9, f"{(tot - cash_part):,.2f} / {bond_part:,.2f}")
-    # 채권 상대가 없으면 이전 식과 비트 동일
-    t, dt = rc_.times, np.diff(rc_.times)
-    seg = (rc_.fund_expected[:-1] + rc_.fund_expected[1:]) / 2 * dt * rc_.ftp
-    years = max(1, int(np.ceil(t[-1] - 0.05)))
-    year_of = np.minimum(np.floor(t[:-1] + 1e-9), years - 1)
-    old = [-float(seg[year_of == y].sum()) for y in range(years)]
-    c.ok("채권 상대 없음: FVA 비용 = 이전 식 (비트 동일)", [row["FVA 비용"] for row in annual_pnl(rc_)] == old)
+    s = simulate(m, d_bond.client_trade.currencies | d_bond.hedge_trade.currencies, max(ends), pn)
+    v = trade_value_paths(tr, m, s)
+    want = float((np.maximum(v - g[None, :], 0) @ (m.disc["KRW"].df(s.times) * trap(s.times) * p.ftp_for("USD"))).mean())
+    c.ok("FVA (조달)", rel(rn.costs["FVA (조달)"], want) < 1e-9, f"{rn.costs['FVA (조달)']:,.2f} / {want:,.2f}")
 
 
 if __name__ == "__main__":

@@ -65,7 +65,7 @@ def sa_ccr_ead(value: np.ndarray, trade: Trade, times: np.ndarray, fx_paths: dic
     무담보: RC = max(V, 0), MF = sqrt(min(잔존만기, 1년)), 잔존만기 하한 10영업일 (267.카.(1)). 만기 시점 노드는 MF = 0
     담보(VM, 임계치 0, 정산 지연 0): C = V → RC = max(-NICA, TH + MTA - NICA, 0) = 0,
           MF = 1.5 x sqrt(MPOR / 250)
-    채권 VM (vm_haircut = h > 0, M37): 양방향 채권. 받은 채권은 (1 - h), 낸 채권은 (1 + h)로 평가하므로 V - C = h|V|.
+    채권 VM (vm_haircut = h > 0, M37. 기본 h = 0이면 현금 VM과 같다): 받은 채권 (1 - h), 낸 채권 (1 + h)로 평가하면 V - C = h|V|.
           x = h|V| - NICA,  RC = max(x, 0),  초과담보 = x. 마지막 지급 노드에도 RC가 남는다 (add-on은 0)
     승수 = min(1, 0.05 + 0.95 x exp((V - C - NICA) / (2 x 0.95 x AddOn)))
     EAD = 1.4 x (RC + 승수 x AddOn)

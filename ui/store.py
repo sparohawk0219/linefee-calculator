@@ -22,7 +22,7 @@ SAMPLE = REPO_DATA / "counterparties.sample.csv"
 MASTER_COLS = ["name", "grade", "pd_pct", "csa", "dealer_line", "credit_rw_pct", "ba_cva_sector", "vm_ccy", "rw_method", "sales_eok",
                "vm_collateral"]
 VM_CCYS = ["USD", "KRW"]   # VM 담보 통화 (선택 열, 없으면 USD). FVA 조달 스프레드 선택에 쓴다
-VM_COLLATERALS = ["현금", "채권"]   # VM 담보 종류 (선택 열, 빈 칸 = 현금). 채권이면 SA-CCR 담보차감률·채권 담보 조달 스프레드 (M37)
+VM_COLLATERALS = ["현금", "채권"]   # VM 담보 종류 (선택 열, 빈 칸 = 현금). 채권이면 조달은 무담보와 같고 SA-CCR 담보차감률 (M37)
 RW_METHODS = ["고정", "IRB"]   # 신용 RW: 고정(credit_rw_pct) 또는 기본내부등급법(PD·매출로 계산, 선택 열, 없으면 고정)
 GRADES = ["투자등급", "투기등급·무등급"]
 CSA_KINDS = ["없음", "VM", "VM+IM"]
@@ -31,7 +31,7 @@ LGD = 0.60   # 마스터에 없는 항목: 고정
 PARAM_FIELDS = ["capital_ratio", "hurdle_after_tax", "tax_rate", "ftp_spread", "ftp_spread_krw", "kva_funding_spread",
                 "kva_funding", "recognise_fba", "ba_cva_marginal_factor", "im_funding_spread", "op_risk_bic",
                 "op_risk_ilm", "processing_cost_krw", "rate_vol_scale",
-                "rate_mean_reversion", "n_paths", "bond_vm_haircut", "bond_funding_spread"]
+                "rate_mean_reversion", "n_paths", "bond_vm_haircut"]
 
 
 def data_dir() -> Path:

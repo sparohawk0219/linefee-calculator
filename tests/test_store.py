@@ -143,8 +143,12 @@ if __name__ == "__main__":
           and [r["vm_collateral"] for r in out] == ["채권", ""]
           and store.counterparty(back["p"]).csa.vm_collateral == "bond"
           and store.counterparty(back["q"]).csa.vm_collateral == "cash")
-    check("PARAM_FIELDS에 채권 두 값", {"bond_vm_haircut", "bond_funding_spread"} <= set(store.PARAM_FIELDS))
-    store.save_params(_rep(BankParams(), bond_vm_haircut=0.06, bond_funding_spread=0.0005))
+    check("PARAM_FIELDS에 채권 VM 담보차감률", "bond_vm_haircut" in store.PARAM_FIELDS)
+    store.save_params(_rep(BankParams(), bond_vm_haircut=0.06))
     got = store.load_params()
-    check("채권 파라미터 저장·다시 읽기", got.bond_vm_haircut == 0.06 and got.bond_funding_spread == 0.0005)
+    check("채권 담보차감률 저장·다시 읽기", got.bond_vm_haircut == 0.06)
+    pj = store.params_path()
+    d = _json.loads(pj.read_text(encoding="utf-8"))
+    pj.write_text(_json.dumps(d | {"bond_funding_spread": 0.001, "없는 키": 1}), encoding="utf-8")
+    check("옛 파일의 없어진 키(bond_funding_spread)는 무시하고 읽는다", store.load_params().bond_vm_haircut == 0.06)
     sys.exit(1 if FAILS else 0)
