@@ -60,6 +60,8 @@ def sa_ccr_ead(value: np.ndarray, trade: Trade, times: np.ndarray, fx_paths: dic
                vm_haircut: float = 0.0) -> np.ndarray:
     """(경로 x 시점) EAD (원화). 경로별 RC·승수로 계산한다 (기대 EAD는 경로 평균).
 
+    im_received: 받은 IM, (시점) 또는 (경로 x 시점) (콜러블 경로별 IM, M36). NICA = 받은 IM x (1 - IM 차감률)도 같은 모양이다.
+
     마지막 지급 시점 t = end에서는 결제 직전 가치를 쓴다: 무담보는 RC만 남고(MF = 0) CVA는 M = 0으로 0.
     현금 VM 상계 집합은 RC = 0이고 add-on도 0으로 둔다(EAD 0).
     무담보: RC = max(V, 0), MF = sqrt(min(잔존만기, 1년)), 잔존만기 하한 10영업일 (267.카.(1)). 만기 시점 노드는 MF = 0
@@ -77,12 +79,13 @@ def sa_ccr_ead(value: np.ndarray, trade: Trade, times: np.ndarray, fx_paths: dic
         # 마지막 지급 시점에는 남은 위험이 없다(담보 = 결제 직전 가치, MPOR 동안 남는 거래 없음) → add-on 0
         mf = np.where(remaining > 1e-9, 1.5 * np.sqrt(csa.reg_mpor_days / 250), 0.0)
         nica = im_received * (1 - csa.im_haircut) if csa.im else np.zeros_like(times)
+        nica = nica if nica.ndim == 2 else nica[None, :]     # (경로 x 시점) 경로별 IM (M36 콜러블) 또는 (1 x 시점)
         addon = base * mf[None, :]
         if vm_haircut > 0:   # 채권 VM (M37): 담보차감률만큼 담보가 모자란다
-            excess = vm_haircut * np.abs(value) - nica[None, :]
+            excess = vm_haircut * np.abs(value) - nica
             rc = np.maximum(excess, 0.0)
         else:
-            excess = -np.broadcast_to(nica[None, :], addon.shape)
+            excess = -np.broadcast_to(nica, addon.shape)
             rc = np.zeros_like(addon)
     else:
         mf = np.sqrt(np.minimum(floor_remaining(remaining), 1.0))
@@ -241,9 +244,13 @@ def simm_curvature_margin(cvr_vertex: np.ndarray, version: str) -> float | None:
 
 
 def simm_im(trade: Trade, t: float, m: MarketData, version: str, vega_vr: np.ndarray | None = None,
-            curv_cvr: np.ndarray | None = None) -> float:
+            curv_cvr: np.ndarray | None = None, opt_delta: np.ndarray | None = None,
+            fx_value: float | None = None) -> float:
     """t 시점 SIMM IM (원화). 오늘 커브의 선도와 선도환율로 남은 현금흐름을 평가한다.
-    vega_vr, curv_cvr: 콜러블 헤지의 IR vega·곡률 위험 노출 (vertex별, 원화). IR 위험군 마진 = delta + vega + 곡률 (5절)."""
+    vega_vr, curv_cvr: 콜러블 거래의 IR vega·곡률 위험 노출 (vertex별, 원화). IR 위험군 마진 = delta + vega + 곡률 (5절).
+    opt_delta: 콜러블 옵션 delta (vertex별, 원화, 거래 통화). 기초 현금흐름 delta에 더한다 (M35: 민감도는 옵션 포함 가치).
+    fx_value: 콜러블 가치 V(t) (원화). 주면 FX 민감도를 기초 현금흐름 PV 대신 이 값의 1%로 잡는다 (M35, 엔진 가치 기준).
+    콜러블은 단일 통화 거래다."""
     if trade.product == "FXFWD":
         return 0.0
     prm = PARAMS[version]
@@ -260,6 +267,10 @@ def simm_im(trade: Trade, t: float, m: MarketData, version: str, vega_vr: np.nda
         fx_pv[leg.ccy] = fx_pv.get(leg.ccy, 0) + pv
     if not k_b:
         return 0.0
+    if opt_delta is not None:
+        k_b[trade.legs[0].ccy] = k_b.get(trade.legs[0].ccy, 0) + opt_delta
+    if fx_value is not None:
+        fx_pv = {trade.legs[0].ccy: fx_value}
     kk, ss = [], []
     for ccy, s in k_b.items():
         rw = np.array(prm["rw_low"] if ccy in LOW_VOL else prm["rw_regular"])
@@ -286,19 +297,19 @@ def simm_im(trade: Trade, t: float, m: MarketData, version: str, vega_vr: np.nda
     return float(np.sqrt(ir**2 + fxm**2 + 2 * prm["psi_ir_fx"] * ir * fxm))
 
 
-def im_profile(trade: Trade, times: np.ndarray, m: MarketData, version: str, vega=None) -> np.ndarray:
+def im_profile(trade: Trade, times: np.ndarray, m: MarketData, version: str, sens=None) -> np.ndarray:
     """시점별 IM. 시뮬레이션 노드마다 직접 계산한다 (마지막 지급 시점부터 0).
 
     예전에는 연 단위 격자에서 구해 선형 보간했는데, 연 지급 거래는 지급일이 격자 바로 뒤라 격자 값이 모두 지급 직전
     (남은 쿠폰 포함) IM이 되어 IM이 체계적으로 과대했다(지급 직후 계단 하락을 놓침, Run C L-038). 노드에서 직접 계산하면 보간 편향이 없다.
+
+    sens: 콜러블 거래의 옵션 포함 민감도 (callable.simm_sens, M35). 마지막 콜일 전 노드는 기초 현금흐름 delta에 옵션 delta를 더하고,
+    FX 민감도를 콜러블 가치 V(t)로 잡고, vega·곡률(sens.vega가 있을 때)을 더한다. 마지막 콜일 뒤 노드는 기초 스왑 그대로다.
     """
     end = m.end_time(trade)
-    if vega is None:
+    if sens is None:
         return np.array([simm_im(trade, float(t), m, version) if t < end - 1e-9 else 0.0 for t in times])
-    # 콜러블 헤지 (callable.vega_profile): 콜일 - t를 만기로. vega는 은행 기준이다.
-    # 이 IM은 SA-CCR에서 받은 IM(딜러가 낸 IM)으로 쓰므로 곡률은 딜러 쪽 부호(-vega)로 계산한다 (vega 마진은 부호 무관)
-    calls, vr = vega
-    ccy = trade.legs[0].ccy
+    calls = sens.calls
     out = []
     for i, t in enumerate(times):
         if t >= end - 1e-9:
@@ -308,10 +319,75 @@ def im_profile(trade: Trade, times: np.ndarray, m: MarketData, version: str, veg
         if not live.any():
             out.append(simm_im(trade, float(t), m, version))
             continue
-        e = calls[live] - t
-        v = vr[i, live] * float(m.fwd_fx(ccy, t))
-        out.append(simm_im(trade, float(t), m, version, vega_by_vertex(e, v), vega_by_vertex(e, -curvature_sf(e) * v)))
+        out.append(_callable_node_im(trade, float(t), m, version, calls[live], sens.delta[i], sens.value[i],
+                                     None if sens.vega is None else sens.vega[i, live]))
     return np.array(out)
+
+
+def _callable_node_im(trade: Trade, t: float, m: MarketData, version: str, calls: np.ndarray, delta: np.ndarray,
+                      value: float, vega: np.ndarray | None) -> float:
+    """콜러블 거래 한 상태의 노드 IM (원화). calls: t 뒤 콜일, delta: 옵션 delta (vertex), value: FX용 가치, vega: 그 콜일들의 vega
+    (모두 통화 단위, 은행 기준). 콜일 - t를 vega 만기로 쓴다.
+    이 IM은 SA-CCR에서 받은 IM(상대방이 낸 IM)으로 쓰므로 곡률은 상대방 쪽 부호(-vega)로 계산한다 (vega 마진은 부호 무관)."""
+    fx = float(m.fwd_fx(trade.legs[0].ccy, t))
+    vv = cv = None
+    if vega is not None:
+        e = calls - t
+        v = vega * fx
+        vv, cv = vega_by_vertex(e, v), vega_by_vertex(e, -curvature_sf(e) * v)
+    return simm_im(trade, t, m, version, vv, cv, delta * fx, float(value) * fx)
+
+
+def im_ladder(trade: Trade, times: np.ndarray, m: MarketData, version: str, sens) -> np.ndarray:
+    """(시점 x 사다리 점) 콜러블 IM (원화, M36). 0 < t < 마지막 콜일 노드에서 점 x_{t,k}마다 im_profile의 노드 식
+    (기초 delta + 점의 옵션 delta, 점의 FX용 가치, 점의 vega·곡률)을 쓴다. t = 0 노드는 한 상태라 모든 점이 가운데 점 값이다.
+    그 밖의 노드(마지막 콜일 뒤, 만기 뒤)는 0으로 둔다 (path_im은 그 노드에서 사다리를 쓰지 않는다)."""
+    calls = sens.calls
+    end = m.end_time(trade)
+    n_l = sens.ladder.shape[1]
+    out = np.zeros((len(times), n_l))
+    for i, t in enumerate(times):
+        live = calls > t + 1e-9
+        if t >= end - 1e-9 or not live.any():
+            continue
+        ks = range(n_l) if t > 0 else [n_l // 2]
+        for k in ks:
+            out[i, k] = _callable_node_im(trade, float(t), m, version, calls[live], sens.ladder_delta[i, k],
+                                          sens.ladder_value[i, k],
+                                          None if sens.ladder_vega is None else sens.ladder_vega[i, k, live])
+        if t <= 0:
+            out[i] = out[i, n_l // 2]
+    return out
+
+
+def path_im(trade: Trade, times: np.ndarray, m: MarketData, version: str, sens, xhat: np.ndarray,
+            alive: np.ndarray) -> np.ndarray:
+    """(경로 x 시점) 콜러블 IM (원화, M36). 양방향 SIMM이라 받은 IM·낸 IM이 같은 행렬이다.
+
+    0 < t < 마지막 콜일: alive(p, t) x [사다리 IM(t, .)를 경로 상태 x^(p, t)로 선형 보간, 사다리 밖은 끝값]
+    t = 0: 모든 경로가 한 상태 x* = 0의 IM. 마지막 콜일 <= t < 만기: alive x 기초 스왑 IM (민감도 인자 없는 im_profile 식). 만기 뒤 0.
+    xhat·alive: callable.deal_paths의 경로 상태·콜 전 여부 (EAD와 같은 alive, 콜일 노드는 행사 판단 전이라 1).
+    """
+    calls = sens.calls
+    end = m.end_time(trade)
+    lad = im_ladder(trade, times, m, version, sens)
+    out = np.zeros(np.shape(alive))
+    for i, t in enumerate(times):
+        if t >= end - 1e-9:
+            continue
+        if not (calls > t + 1e-9).any():
+            out[:, i] = alive[:, i] * simm_im(trade, float(t), m, version)
+        elif t <= 0:
+            out[:, i] = lad[i, sens.ladder.shape[1] // 2]
+        else:
+            out[:, i] = alive[:, i] * np.interp(xhat[:, i], sens.ladder[i], lad[i])
+    return out
+
+
+def path_mean(im: np.ndarray) -> np.ndarray:
+    """(경로 x 시점) IM의 시점별 경로 평균. 모든 경로가 같은 값인 시점(t = 0 등)은 그 값 그대로다 (부동소수 평균의 끝자리 오차 없이)."""
+    same = np.all(im == im[:1], axis=0)
+    return np.where(same, im[0], im.mean(axis=0))
 
 
 # ---------------------------------------------------------------------------

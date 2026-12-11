@@ -29,8 +29,9 @@ from dataclasses import dataclass, replace
 from functools import lru_cache
 
 import numpy as np
+from simm import VERTICES
 
-from .engine import rate_kappas, trade_value_paths, trade_value_today
+from .engine import leg_amounts_today, rate_kappas, trade_value_paths, trade_value_today
 from .market import MarketData, swaption_vol
 from .trade import BankParams, Trade, fixed_amounts, zero_accrual
 from .trade import deposit_hedge as _deposit_hedge
@@ -179,9 +180,9 @@ def _payer_parts(trade: Trade, m: MarketData, t: float, xs, zeta_t, kappa):
     return fl, ann
 
 
-def _fit_sigma(trade: Trade, m: MarketData, kappa: float, times: np.ndarray, sig_before: list, k: int,
-               vol_factor: float = 1.0) -> float:
-    """k번째 콜일의 co-terminal ATM 스왑션(시장 변동성 x vol_factor)에 맞는 구간 sigma (앞 구간 sigma는 고정)."""
+def _swaption_gap(trade: Trade, m: MarketData, kappa: float, times: np.ndarray, sig_before: list, k: int,
+                  vol_factor: float = 1.0):
+    """k번째 콜일 구간 sigma s의 함수: 모형 co-terminal ATM 스왑션 가격 - 시장(변동성 x vol_factor) 가격 (앞 구간 sigma는 고정)."""
     ccy = call_leg(trade).ccy
     disc = m.disc_for(call_leg(trade))
     end = m.end_time(trade)
@@ -203,7 +204,17 @@ def _fit_sigma(trade: Trade, m: MarketData, kappa: float, times: np.ndarray, sig
         numer = np.exp(ht * xq + 0.5 * ht**2 * z) / disc.df(tk)
         return float(np.sum(w * payoff / numer) / np.sqrt(np.pi)) - target
 
-    lo, hi = 1e-6, 0.05
+    return price
+
+
+SIG_LO, SIG_HI = 1e-6, 0.05     # 구간 sigma 탐색 범위
+
+
+def _fit_sigma(trade: Trade, m: MarketData, kappa: float, times: np.ndarray, sig_before: list, k: int,
+               vol_factor: float = 1.0) -> float:
+    """k번째 콜일의 co-terminal ATM 스왑션(시장 변동성 x vol_factor)에 맞는 구간 sigma (앞 구간 sigma는 고정)."""
+    price = _swaption_gap(trade, m, kappa, times, sig_before, k, vol_factor)
+    lo, hi = SIG_LO, SIG_HI
     if price(lo) > 0:
         return lo
     if price(hi) < 0:
@@ -216,6 +227,27 @@ def calibrate(trade: Trade, m: MarketData, kappa: float, times: np.ndarray) -> L
     sig = []
     for k in range(len(times)):
         sig.append(_fit_sigma(trade, m, kappa, times, sig, k))
+    return Lgm(kappa, np.append([0.0], times), np.array(sig))
+
+
+def recalibrate(trade: Trade, m: MarketData, kappa: float, times: np.ndarray, guess: np.ndarray) -> Lgm:
+    """calibrate와 같은 보정을 guess(bump 전 sigma) 근처에서 할선법으로 푼다 (커브 bump처럼 sigma가 조금만 바뀔 때).
+    guess가 탐색 범위 끝이면 calibrate와 같은 이분법을 쓴다."""
+    sig = []
+    for k in range(len(times)):
+        g0 = float(guess[k])
+        if not SIG_LO < g0 < SIG_HI:
+            sig.append(_fit_sigma(trade, m, kappa, times, sig, k))
+            continue
+        price = _swaption_gap(trade, m, kappa, times, sig, k)
+        a, b = g0, g0 * (1 + 1e-4)
+        fa, fb = price(a), price(b)
+        for _ in range(6):
+            if fb == fa or abs(b - a) < 1e-14:
+                break
+            a, fa, b = b, fb, b - fb * (b - a) / (fb - fa)
+            fb = price(b)
+        sig.append(b)
     return Lgm(kappa, np.append([0.0], times), np.array(sig))
 
 
@@ -439,6 +471,7 @@ class PathResult:
     v0_hedge: float
     call_prob: np.ndarray  # 콜일별 누적 콜 확률 (시뮬레이션 측도)
     sol: Solved
+    xhat: np.ndarray       # (경로 x 시점) 경로 상태 x^ (헤지 기초 가치를 맞춘 x). 거래 만기 뒤 시점은 nan
 
 
 def deal_paths(client: Trade, hedge: Trade, m: MarketData, s, p: BankParams) -> PathResult:
@@ -456,6 +489,7 @@ def deal_paths(client: Trade, hedge: Trade, m: MarketData, s, p: BankParams) -> 
         decide_at.setdefault(i, []).append(j)
     alive = np.ones(n_paths, dtype=bool)
     alive_all = np.ones((n_paths, n_t))
+    xhat_all = np.full((n_paths, n_t), np.nan)
     out = {k: np.zeros_like(v) for k, v in base.items()}
     keymap = {"고객": "client", "딜러": "hedge"}
     for i, t in enumerate(s.times):
@@ -469,6 +503,7 @@ def deal_paths(client: Trade, hedge: Trade, m: MarketData, s, p: BankParams) -> 
             xhat = np.interp(uh_path[:, i], us, sol.xs[order])
         else:
             xhat = np.zeros(n_paths)
+        xhat_all[:, i] = xhat
         js = decide_at.get(i, [])
         for name in out:
             if js:
@@ -484,14 +519,296 @@ def deal_paths(client: Trade, hedge: Trade, m: MarketData, s, p: BankParams) -> 
                           for tk in sol.calls])
     vc = trade_value_today(client, m) + _at0(sol, "client") * m.spot[ccy] + deposit_cash(client, m)
     vh = trade_value_today(hedge, m) + _at0(sol, "hedge") * m.spot[ccy]
-    return PathResult(out, alive_all, vc, vh, call_prob, sol)
+    return PathResult(out, alive_all, vc, vh, call_prob, sol, xhat_all)
 
 
 # ---------------------------------------------------------------------------
-# SIMM vega (헤지 IM용)
+# SIMM 민감도 (VM+IM 상대의 IM, DECISIONS M35): 옵션을 포함한 가치 V(r+1bp) - V(r), V(sigma(1+h)) - V
 # ---------------------------------------------------------------------------
 VEGA_BUMP = 0.01     # 변동성 상대 1% (SIMM vega 위험 노출 = sigma x dV/dsigma ~ (V(sigma(1+h)) - V) / h)
-_VEGA_CACHE: dict = {}
+DELTA_BUMP = 1e-4    # zero 금리 +1bp (SIMM 금리 delta)
+POINT_TOL = 1e-8     # 한 점 bump가 같은 시점으로 보는 차이 (년)
+SENS_CACHE_SIZE = 4  # 캐시에 남기는 입력 수 (딜러·고객 두 거래가 서로 밀어내지 않게)
+_SENS_CACHE: dict = {}
+# 경로별 IM 상태 사다리 (M36): 노드 t마다 x*(t) + z sqrt(zeta_t), z는 -IM_LADDER_SD ~ +IM_LADDER_SD 등간격 IM_LADDER_N점 (홀수, 가운데 z = 0)
+IM_LADDER_N = 13
+IM_LADDER_SD = 3.0
+
+
+def ladder_z(n: int, half: float) -> np.ndarray:
+    """사다리 점의 표준편차 배수 z_k = -half + 2 half k / (n - 1), k = 0..n-1. 가운데 점은 정확히 0이다 (n = 1이면 [0])."""
+    if n % 2 != 1:
+        raise ValueError(f"사다리 점 수는 홀수여야 합니다: {n}")
+    if n == 1:
+        return np.zeros(1)
+    z = -half + 2 * half * np.arange(n) / (n - 1)
+    z[n // 2] = 0.0
+    return z
+
+
+class _PointBump:
+    """시점 s 한 점에서만 로그 할인계수를 -h 옮긴 커브 (다른 시점은 그대로)."""
+
+    def __init__(self, base, s: float, h: float):
+        self.base, self.s, self.h = base, s, h
+        self.name = getattr(base, "name", "")
+
+    def df(self, u):
+        u = np.asarray(u, dtype=float)
+        return self.base.df(u) * np.where(np.abs(u - self.s) < POINT_TOL, math.exp(-self.h), 1.0)
+
+
+def _point_bumped(m: MarketData, ccy: str, s: float, h: float = DELTA_BUMP) -> MarketData:
+    """ccy의 할인·추정·자국 담보 커브를 모두 시점 s 한 점에서 bump한 시장. 스왑션 정규 변동성은 그대로다
+    (sigma는 이 커브에서 다시 맞춘다). 선도환율은 쓰지 않는다 (옵션 모형은 통화 단위)."""
+    def bump(d):
+        return {**d, ccy: _PointBump(d[ccy], s, h)} if ccy in d else d
+    return replace(m, disc=bump(m.disc), proj=bump(m.proj), local=bump(m.local), _curve_cache={})
+
+
+def forward_value(trade: Trade, m: MarketData, times: np.ndarray) -> np.ndarray:
+    """오늘 커브의 선도로 본 시점별 기초 거래 가치 U_fwd(t) (통화 단위, 은행 기준, 지급일 > t).
+
+    엔진과 같은 기준이다: 금액은 engine.leg_amounts_today(변동 다리는 추정 커브의 선도, 만기 원금 포함), 할인은 disc_for.
+    t = 0이면 trade_value_today / 현물환율과 같다.
+    """
+    times = np.asarray(times, dtype=float)
+    out = np.zeros(len(times))
+    for leg in trade.legs:
+        pay, amt = leg_amounts_today(leg, trade, m)
+        disc = m.disc_for(leg)
+        pv = amt * disc.df(pay)
+        tail = np.append(np.cumsum(pv[::-1])[::-1], 0.0)            # tail[k] = sum_{i >= k} pv_i
+        k = np.searchsorted(pay, times + 1e-9, side="right")       # 지급일 > t 인 첫 순번
+        out += leg.sign * tail[k] / disc.df(times)
+    return out
+
+
+def _vertex_weights(tau: np.ndarray) -> np.ndarray:
+    """(SIMM vertex x 남은 기간) 배분 가중치. simm.vertex_pv01과 같다 (vertex 사이 선형, 양끝 밖은 끝 vertex)."""
+    w = np.zeros((len(VERTICES), len(tau)))
+    for n, x in enumerate(tau):
+        j = int(np.searchsorted(VERTICES, x))
+        if j == 0:
+            w[0, n] = 1.0
+        elif j >= len(VERTICES):
+            w[-1, n] = 1.0
+        else:
+            a = (VERTICES[j] - x) / (VERTICES[j] - VERTICES[j - 1])
+            w[j - 1, n], w[j, n] = a, 1.0 - a
+    return w
+
+
+def _bump_points(trades, m: MarketData) -> np.ndarray:
+    """옵션 모형이 커브를 읽는 시점 (지급일·시작일 > 0). 콜일은 콜 다리 지급일이다."""
+    pts = [np.concatenate([m.schedule(tr, l).pay, m.schedule(tr, l).start]) for tr in trades for l in tr.legs]
+    s = np.unique(np.round(np.concatenate(pts), 10))
+    return s[s > POINT_TOL]
+
+
+def _shifted_state(trade: Trade, m: MarketData, t: float, zeta_t: float, kappa: float, x0, dx: float, target):
+    """모형(m, zeta_t)의 기초 가치 underlying(t, x) = target인 x. x0 근처에서 할선법 (기초 가치는 x에 단조).
+
+    x0·target은 같은 길이의 배열(사다리 점)도 된다: 점마다 따로 푼 것과 같은 연산을 한 번에 한다. 스칼라를 주면 스칼라를 돌려준다.
+    """
+    scalar = np.ndim(x0) == 0
+    x0 = np.atleast_1d(np.asarray(x0, dtype=float))
+    target = np.broadcast_to(np.asarray(target, dtype=float), x0.shape)
+    n = len(x0)
+    f = underlying(trade, m, t, np.concatenate([x0, x0 + dx]), zeta_t, kappa, after=True) - np.concatenate([target, target])
+    fa, fb = f[:n], f[n:]
+    flat = fb == fa
+    with np.errstate(divide="ignore", invalid="ignore"):
+        x1 = np.where(flat, x0, x0 - fa * dx / (fb - fa))
+        f1 = underlying(trade, m, t, x1, zeta_t, kappa, after=True) - target
+        near = np.abs(x1 - x0) <= np.abs(x1 - x0 - dx)     # x1에 가까운 점과 한 번 더
+        xa, fa2 = np.where(near, x0, x0 + dx), np.where(near, fa, fb)
+        x2 = np.where(f1 == fa2, x1, x1 - f1 * (x1 - xa) / (f1 - fa2))
+    out = np.where(flat, x0, x2)
+    return float(out[0]) if scalar else out
+
+
+@dataclass
+class SimmSens:
+    """콜러블 거래의 시점별 SIMM 민감도 (은행 기준, 통화 단위). regcap.im_profile·im_ladder가 받는다.
+
+    delta·value·vega·xstar는 사다리 가운데 점 x*(t) 한 상태다 (M35, im_profile). ladder_*는 상태 사다리의 점별 값이다 (M36, 경로별 IM).
+    가운데 점(ladder[:, N // 2])의 ladder_* 값은 delta·value·vega와 같다. 마지막 콜일 뒤·t = 0 노드는 모든 점이 가운데 점 값이다.
+    """
+    calls: np.ndarray            # 콜일
+    delta: np.ndarray            # (시점 x SIMM vertex) 옵션 delta: zero 금리 vertex +1bp의 O 변화 (기초 delta는 regcap이 더한다)
+    value: np.ndarray            # (시점) 콜러블 가치 V(t) = U_fwd(t) + O(t, x*(t)) (FX 민감도용)
+    vega: np.ndarray | None      # (시점 x 콜일) vega 위험 노출, vega=False면 None
+    xstar: np.ndarray            # (시점) 읽는 상태 x*(t)
+    clipped: int                 # x*가 풀이 x 격자 밖이라 끝값에 붙은 노드 수
+    z: np.ndarray                # (N) 사다리 점의 표준편차 배수 (가운데 0)
+    ladder: np.ndarray           # (시점 x N) 사다리 상태 x_{t,k} = x*(t) + z_k sqrt(zeta_t) (헤지 LGM)
+    ladder_delta: np.ndarray     # (시점 x N x SIMM vertex) 점별 옵션 delta
+    ladder_value: np.ndarray     # (시점 x N) 점별 FX용 가치 U_fwd(t) + [u(t, x_k) - u(t, x*)] + O(t, x_k) (IM을 지는 거래)
+    ladder_vega: np.ndarray | None   # (시점 x N x 콜일) 점별 vega 위험 노출
+    lgm: Lgm                     # 상태 좌표의 LGM (deal_paths의 x^와 같은 모형)
+    xs: np.ndarray               # 풀이 x 격자
+
+
+def _sens_key(hedge: Trade, m: MarketData, p: BankParams, times: np.ndarray, client: Trade | None, vega: bool) -> str:
+    """simm_sens 캐시 키: 거래, 평가일·출처, 그 통화 스왑션 격자 내용, 할인·추정 커브 노드 값, 풀이에 쓰는 kappa, 시점, 사다리 설정."""
+    ccy = call_leg(hedge).ccy
+    hsh = hashlib.sha1()
+    g = m.swpt.get(ccy) or {}
+    for k in ("exp", "ten", "vol"):
+        hsh.update(np.asarray(g.get(k, []), float).tobytes())
+    for tr in (hedge, client):
+        for leg in (tr.legs if tr is not None else []):
+            hsh.update(_curve_bytes(m.disc_for(leg)))
+            if leg.kind == "float":
+                hsh.update(_curve_bytes(m.proj[leg.ccy]))
+    kappa = rate_kappas(m, [ccy], p, local=True)[ccy]
+    return repr((hedge, client, bool(vega), m.source, m.as_of, hsh.hexdigest(), float(kappa),
+                 tuple(np.round(times, 10)), int(IM_LADDER_N), float(IM_LADDER_SD)))
+
+
+def simm_sens(hedge: Trade, m: MarketData, p: BankParams, times: np.ndarray, client: Trade | None = None,
+              vega: bool = True) -> SimmSens:
+    """콜러블 거래의 노드별 SIMM 민감도 (M35). client=None이면 헤지(딜러 콜 보유), 아니면 그 고객 거래(행사는 딜러 판단 hedge, 고정).
+
+    노드 t의 가치 V(t) = U_fwd(t) + O(t, x*(t)). U_fwd는 엔진이 오늘 커브의 선도로 본 기초 가치(forward_value),
+    x*(t)는 헤지 기초 가치 underlying(t, x)가 헤지 U_fwd(t)와 같아지는 상태다 (지급일 > t, deal_paths의 x^ 연결과 같은 방식, t = 0이면 0).
+    민감도는 시장(또는 변동성)을 bump한 모형에서 다시 찾은 상태 x^_b(기초 가치 = bump한 시장의 U_fwd + 기준 상태의 기초 가치 - U_fwd,
+    뒤 항은 x 격자 보간 잔차)에서 읽은 O와의 차이다. 같은 x에서 읽으면 sigma·zeta가 바뀐 만큼의 상태 이동이 민감도로 잡힌다 (L-097).
+
+    금리 delta: 옵션 모형은 커브를 지급·시작일(기저 점)과 노드 시점에서만 읽는다. 기저 점마다 그 통화 커브 전부의 로그 할인계수를
+    한 점 -1bp 옮겨 sigma를 다시 맞추고 딜러 행사를 다시 풀어(decide=True) 모든 노드의 O 변화를 한 번에 얻는다.
+    노드 t의 vertex j bump(남은 기간 tau에 삼각 가중 zero +1bp, 로그 할인계수 -1bp x w_j(tau) x tau)는 기저 점 응답의 선형 결합이다.
+    vega: 콜일 k의 co-terminal 스왑션 변동성만 상대 1% 올리고(k 이후 구간 sigma를 다시 맞춰 다른 스왑션 가격은 그대로) 딜러 행사를
+    다시 푼다. SIMM IR vega는 만기(= 콜일 - t) vertex로 나눈다 (regcap.simm_im). 마지막 콜일 뒤 노드는 옵션이 없어 0이다.
+    상태 사다리 (M36): 0 < t < 마지막 콜일 노드마다 x_{t,k} = x*(t) + z_k sqrt(zeta_t) (z: ladder_z(IM_LADDER_N, IM_LADDER_SD))에서
+    같은 규칙으로 옵션 delta·vega·FX용 가치를 낸다. 점 x_k의 상태 잔차는 u(t, x_k) - U_fwd(t)이고, bump 모형의 상태는 기초 가치가
+    bump한 U_fwd + 그 잔차인 점이다. 기저 점 풀이 횟수는 한 상태와 같고 상태 재탐색과 O 읽기만 점 수만큼이다.
+    가운데 점은 x* 한 상태 계산을 그대로 쓴다 (M35 값과 비트 동일).
+    같은 입력이면 다시 계산하지 않는다 (손익분기 반복에서 헤지는 그대로).
+    """
+    global _SENS_CACHE
+    key = _sens_key(hedge, m, p, times, client, vega)
+    hit = _SENS_CACHE.get(key)
+    if hit is not None:
+        return hit
+    times = np.asarray(times, dtype=float)
+    side = "hedge" if client is None else "client"
+    sol = solve(hedge.mirrored() if client is None else client, hedge, m, p, times)
+    k_, xs, grid, calls, idx = sol.lgm.kappa, sol.xs, sol.grid, sol.calls, sol.call_idx
+    ccy = call_leg(hedge).ccy
+    dx = float(xs[1] - xs[0])
+    gi = {round(float(t), 10): i for i, t in enumerate(grid)}
+    rows = [gi.get(round(float(t), 10)) for t in times]
+    last = float(calls[-1]) if len(calls) else -np.inf
+    live = np.array([g is not None and t < last - 1e-9 for t, g in zip(times, rows)], dtype=bool)
+    zeta = sol.lgm.zeta(grid)
+    opt = sol.option[side]
+    u_fwd = forward_value(hedge, m, times)              # 상태를 정하는 기초 가치 (딜러 판단 거래)
+    x0, gap, clipped = np.zeros(len(times)), np.zeros(len(times)), 0
+    o0 = np.zeros(len(times))
+    for i in np.flatnonzero(live):
+        g = rows[i]
+        if times[i] > 0:                                # t = 0은 zeta 0이라 x* = 0
+            u = underlying(hedge, m, grid[g], xs, zeta[g], k_, after=True)
+            order = np.argsort(u)
+            us = u[order]
+            x0[i] = np.interp(u_fwd[i], us, xs[order])
+            clipped += int(u_fwd[i] < us[0] or u_fwd[i] > us[-1])
+        gap[i] = float(underlying(hedge, m, grid[g], np.array([x0[i]]), zeta[g], k_, after=True)[0]) - u_fwd[i]
+        o0[i] = np.interp(x0[i], xs, opt[g])
+    fwd_tr = u_fwd if client is None else forward_value(client, m, times)    # IM을 지는 거래의 선도가치
+    value = fwd_tr + o0
+
+    # 상태 사다리 (M36): 가운데 점은 위의 x* 한 상태 계산 그대로 두고, 나머지 점(off)은 같은 규칙을 점 배열로 따로 계산한다.
+    # 점 x_k의 상태 잔차 gap_k = u(t, x_k) - U_fwd(t), bump 모형의 상태는 기초 가치 = bump한 U_fwd + gap_k. t = 0은 zeta 0이라 한 상태다.
+    z = ladder_z(IM_LADDER_N, IM_LADDER_SD)
+    c = len(z) // 2
+    zo = np.delete(z, c)
+    lad = live & (times > 0) & (len(zo) > 0)
+    tr = hedge if client is None else client
+    xo, gap_o = np.repeat(x0[:, None], len(zo), axis=1), np.repeat(gap[:, None], len(zo), axis=1)
+    o0_o, val_o = np.repeat(o0[:, None], len(zo), axis=1), np.repeat(value[:, None], len(zo), axis=1)
+    for i in np.flatnonzero(lad):
+        g = rows[i]
+        xo[i] = x0[i] + zo * math.sqrt(zeta[g])
+        gap_o[i] = underlying(hedge, m, grid[g], xo[i], zeta[g], k_, after=True) - u_fwd[i]
+        o0_o[i] = np.interp(xo[i], xs, opt[g])
+        ut = underlying(tr, m, grid[g], np.concatenate([[x0[i]], xo[i]]), zeta[g], k_, after=True)
+        val_o[i] = fwd_tr[i] + (ut[1:] - ut[0]) + o0_o[i]
+
+    def read(i, mb, lg_zeta, ob, target):
+        """bump한 모형에서 다시 찾은 상태의 O - 기준 O."""
+        g = rows[i]
+        xb = _shifted_state(hedge, mb, grid[g], lg_zeta[g], k_, x0[i], dx, target)
+        return np.interp(xb, xs, ob[g]) - o0[i]
+
+    def read_off(i, mb, lg_zeta, ob, target):
+        """read와 같은 규칙을 사다리의 나머지 점에 (점 배열)."""
+        g = rows[i]
+        xb = _shifted_state(hedge, mb, grid[g], lg_zeta[g], k_, xo[i], dx, target)
+        return np.interp(xb, xs, ob[g]) - o0_o[i]
+
+    def bumped_option(mb, lg):
+        """bump한 모형의 O. 헤지는 딜러 행사를 다시 푼다. 고객 거래는 딜러 판단(bump 전 행사 영역)을 고정한다: 딜러에게 최적인 영역은
+        헤지 가치에는 1차로 영향이 없지만(포락선) 라인피만큼 다른 고객 거래에는 영역 이동이 그대로 들어가고, x 격자 한 칸 단위로 뒤집혀 튄다."""
+        if client is not None:
+            return _induct(client, mb, lg, xs, grid, calls, idx, decide=False, exercise=sol.exercise)[0]
+        return _induct(hedge, mb, lg, xs, grid, calls, idx, decide=True)[0]
+
+    # 금리 delta: 기저 점 응답 dO[노드, 점] -> vertex 결합
+    pts = _bump_points([hedge] + ([client] if client is not None else []), m)
+    d_o = np.zeros((len(times), len(pts)))
+    d_oo = np.zeros((len(times), len(zo), len(pts)))
+    for b, s in enumerate(pts):
+        nodes = np.flatnonzero(live & (times < s - POINT_TOL))
+        if not len(nodes):
+            continue
+        mb = _point_bumped(m, ccy, float(s))
+        lg = recalibrate(hedge, mb, k_, calls, sol.lgm.sigma)
+        ob, zb = bumped_option(mb, lg), lg.zeta(grid)
+        ub = forward_value(hedge, mb, times[nodes])
+        for n, i in enumerate(nodes):
+            d_o[i, b] = read(i, mb, zb, ob, ub[n] + gap[i])
+            if lad[i]:
+                d_oo[i, :, b] = read_off(i, mb, zb, ob, ub[n] + gap_o[i])
+    delta = np.zeros((len(times), len(VERTICES)))
+    for i in np.flatnonzero(live):
+        tau = pts - times[i]
+        use = tau > POINT_TOL
+        delta[i] = _vertex_weights(tau[use]) @ (tau[use] * d_o[i, use])
+    delta_o = np.repeat(delta[:, None, :], len(zo), axis=1)
+    for i in np.flatnonzero(lad):
+        tau = pts - times[i]
+        use = tau > POINT_TOL
+        delta_o[i] = (_vertex_weights(tau[use]) @ (tau[use][:, None] * d_oo[i][:, use].T)).T
+
+    vr = vr_o = None
+    if vega:
+        vr = np.zeros((len(times), len(calls)))
+        vr_o = np.zeros((len(times), len(zo), len(calls)))
+        for k in range(len(calls)):
+            sig = list(sol.lgm.sigma[:k])      # 앞 구간 그대로, k는 bump한 변동성에, 뒤 구간은 원래 시장 변동성에 다시 맞춘다
+            for j in range(k, len(calls)):
+                sig.append(_fit_sigma(hedge, m, k_, calls, sig, j, 1 + VEGA_BUMP if j == k else 1.0))
+            lg = Lgm(k_, sol.lgm.knots, np.array(sig))
+            ob, zb = bumped_option(m, lg), lg.zeta(grid)
+            for i in np.flatnonzero(live & (times < calls[k] - 1e-9)):
+                vr[i, k] = read(i, m, zb, ob, u_fwd[i] + gap[i]) / VEGA_BUMP
+                if lad[i]:
+                    vr_o[i, :, k] = read_off(i, m, zb, ob, u_fwd[i] + gap_o[i]) / VEGA_BUMP
+        rest = ~lad                            # 사다리가 한 상태인 노드 (t = 0, 마지막 콜일 뒤): 모든 점이 가운데 점
+        vr_o[rest] = vr[rest][:, None, :]
+
+    def with_center(center, others):
+        """(시점 x ...) 가운데 점 값과 (시점 x (N-1) x ...) 나머지 점 값을 (시점 x N x ...) 사다리 순서로."""
+        return np.concatenate([others[:, :c], center[:, None], others[:, c:]], axis=1)
+
+    out = SimmSens(calls, delta, value, vr, x0, clipped, z, with_center(x0, xo), with_center(delta, delta_o),
+                   with_center(value, val_o), None if vr is None else with_center(vr, vr_o), sol.lgm, xs)
+    keep = list(_SENS_CACHE.items())[-(SENS_CACHE_SIZE - 1):]
+    _SENS_CACHE = dict(keep + [(key, out)])     # 한 번의 대입으로 바꿔 끼운다 (세션 스레드가 반쯤 지운 dict를 보지 않는다)
+    return out
 
 
 def _curve_bytes(c) -> bytes:
@@ -501,47 +818,7 @@ def _curve_bytes(c) -> bytes:
     return b"|".join(_curve_bytes(getattr(c, k)) for k in ("a", "b", "c"))
 
 
-def _vega_key(hedge: Trade, m: MarketData, p: BankParams, times: np.ndarray) -> str:
-    """vega_profile 캐시 키: 헤지, 평가일·출처, 그 통화 스왑션 격자 내용, 할인·추정 커브 노드 값, 풀이에 쓰는 kappa, 시점."""
-    ccy = call_leg(hedge).ccy
-    hsh = hashlib.sha1()
-    g = m.swpt.get(ccy) or {}
-    for k in ("exp", "ten", "vol"):
-        hsh.update(np.asarray(g.get(k, []), float).tobytes())
-    for leg in hedge.legs:
-        hsh.update(_curve_bytes(m.disc_for(leg)))
-        if leg.kind == "float":
-            hsh.update(_curve_bytes(m.proj[leg.ccy]))
-    kappa = rate_kappas(m, [ccy], p, local=True)[ccy]
-    return repr((hedge, m.source, m.as_of, hsh.hexdigest(), float(kappa), tuple(np.round(times, 10))))
-
-
 def vega_profile(hedge: Trade, m: MarketData, p: BankParams, times: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """(콜일, 시점 x 콜일 vega 위험 노출). 은행 기준 헤지 가치, 통화 단위, 선도 경로(x = 0)에서 콜 전 조건부.
-
-    콜일 k의 co-terminal 스왑션 변동성만 상대 1% 올리고(k 이후 구간 sigma를 다시 맞춰 다른 스왑션 가격은 그대로) 딜러 행사를 다시 풀어
-    시점별 가치 변화 / 1%를 구한다. SIMM IR vega는 만기(= 콜일 - t) vertex로 나눈다 (regcap.simm_im).
-    같은 헤지·시장·격자면 다시 계산하지 않는다 (손익분기 반복에서 헤지는 그대로).
-    """
-    global _VEGA_CACHE
-    key = _vega_key(hedge, m, p, times)
-    hit = _VEGA_CACHE.get(key)
-    if hit is not None:
-        return hit
-    sol = solve(hedge.mirrored(), hedge, m, p, times)
-    calls, idx = sol.calls, sol.call_idx
-    gi = {round(float(t), 10): i for i, t in enumerate(sol.grid)}
-    rows = [gi.get(round(float(t), 10)) for t in times]
-    base = np.array([np.interp(0.0, sol.xs, sol.option["hedge"][g]) if g is not None else 0.0 for g in rows])
-    vr = np.zeros((len(times), len(calls)))
-    for k in range(len(calls)):
-        sig = list(sol.lgm.sigma[:k])          # 앞 구간 그대로, k는 bump한 변동성에, 뒤 구간은 원래 시장 변동성에 다시 맞춘다
-        for j in range(k, len(calls)):
-            sig.append(_fit_sigma(hedge, m, sol.lgm.kappa, calls, sig, j, 1 + VEGA_BUMP if j == k else 1.0))
-        lg = Lgm(sol.lgm.kappa, sol.lgm.knots, np.array(sig))
-        oh, _, _ = _induct(hedge, m, lg, sol.xs, sol.grid, calls, idx, decide=True)
-        bumped = np.array([np.interp(0.0, sol.xs, oh[g]) if g is not None else 0.0 for g in rows])
-        vr[:, k] = np.where(times < calls[k] - 1e-9, (bumped - base) / VEGA_BUMP, 0.0)
-    _VEGA_CACHE = {key: (calls, vr)}      # 한 번의 대입으로 바꿔 끼운다 (세션 스레드가 반쯤 지운 dict를 보지 않는다)
-    return calls, vr
-
+    """(콜일, 시점 x 콜일 vega 위험 노출). 헤지 기준 simm_sens의 vega (같은 캐시)."""
+    s = simm_sens(hedge, m, p, times)
+    return s.calls, s.vega

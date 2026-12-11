@@ -37,7 +37,7 @@ from .market import MarketData
 from simm import PARAMS as SIMM_PARAMS
 
 from . import callable as cl
-from .regcap import capital_paths, ccp_im_profile, im_profile, sa_ccr_ead
+from .regcap import capital_paths, ccp_im_profile, im_profile, path_im, path_mean, sa_ccr_ead
 from .trade import BankParams, Counterparty, Deal, Trade, collateralised, untradable, vm_haircut
 
 
@@ -337,15 +337,17 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
             ccy = tr.legs[0].ccy
             im_post = ccp_im_profile(tr, times, m, s.rate_vol[ccy], p.ccp_im_mpor_days, p.ccp_im_conf)
             im_recv = np.zeros_like(times)
-        elif cp.csa.vm and cp.csa.im:   # 양방향 SIMM, 같은 금액. 콜러블 헤지는 IR vega 포함 (위험가중치가 있을 때)
-            vega = None
-            if callable_deal and name == "딜러" and SIMM_PARAMS[p.simm_version].get("rw_vega") is not None:
-                vega = cl.vega_profile(tr, m, p, times)
-            im_post = im_recv = im_profile(tr, times, m, p.simm_version, vega)
+        elif cp.csa.vm and cp.csa.im:   # 양방향 SIMM, 같은 금액. 콜러블 스왑은 옵션 포함 민감도 (M35, vega·곡률은 위험가중치가 있을 때)
+            if callable_deal and tr.form != "deposit":   # 경로별 IM (M36): (경로 x 시점), 콜된 경로는 0
+                sens = cl.simm_sens(deal.hedge_trade, m, p, times, client=None if name == "딜러" else tr,
+                                    vega=SIMM_PARAMS[p.simm_version].get("rw_vega") is not None)
+                im_post = im_recv = path_im(tr, times, m, p.simm_version, sens, cp_res.xhat, alive_paths)
+            else:
+                im_post = im_recv = im_profile(tr, times, m, p.simm_version)
         else:
             im_post = im_recv = np.zeros_like(times)
         if name == "딜러":
-            im_dealer = im_post
+            im_dealer = path_mean(im_post) if im_post.ndim == 2 else im_post   # 화면 IM: 경로 평균 (콜된 경로 0 포함)
         if tr.form == "deposit":   # 예금은 파생이 아니다: 고객 신용·CVA 자본, E/L 없음. 조달(B)에는 들어간다 (M33)
             unc += v
             unc_fwd += v.mean(axis=0)
@@ -369,9 +371,14 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
                 unc_fwd += v.mean(axis=0) if callable_deal else trade_forward_value(tr, m, times)
             else:                                # 현금 VM: 담보 = 시가라 조달 필요액에 들어가지 않는다
                 vm_net += -v
-            mva = float(im_post * p.im_funding_spread * disc @ trap)
-            costs[f"MVA ({name} IM)"] = mva
-            path_cost += mva
+            if im_post.ndim == 2:   # 경로별 IM (M36): 경로별 MVA, 비용은 경로 평균
+                mva_path = im_post * p.im_funding_spread * disc[None, :] @ trap
+                costs[f"MVA ({name} IM)"] = float(mva_path.mean())
+                path_cost += mva_path
+            else:
+                mva = float(im_post * p.im_funding_spread * disc @ trap)
+                costs[f"MVA ({name} IM)"] = mva
+                path_cost += mva
         else:
             unc += v
             unc_fwd += v.mean(axis=0) if callable_deal else trade_forward_value(tr, m, times)
