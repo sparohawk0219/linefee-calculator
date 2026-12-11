@@ -19,8 +19,10 @@ from linefee.trade import BA_CVA_RW, CSA, BankParams, Counterparty
 
 REPO_DATA = Path(__file__).resolve().parent.parent / "data"
 SAMPLE = REPO_DATA / "counterparties.sample.csv"
-MASTER_COLS = ["name", "grade", "pd_pct", "csa", "dealer_line", "credit_rw_pct", "ba_cva_sector", "vm_ccy", "rw_method", "sales_eok"]
+MASTER_COLS = ["name", "grade", "pd_pct", "csa", "dealer_line", "credit_rw_pct", "ba_cva_sector", "vm_ccy", "rw_method", "sales_eok",
+               "vm_collateral"]
 VM_CCYS = ["USD", "KRW"]   # VM 담보 통화 (선택 열, 없으면 USD). FVA 조달 스프레드 선택에 쓴다
+VM_COLLATERALS = ["현금", "채권"]   # VM 담보 종류 (선택 열, 빈 칸 = 현금). 채권이면 SA-CCR 담보차감률·채권 담보 조달 스프레드 (M37)
 RW_METHODS = ["고정", "IRB"]   # 신용 RW: 고정(credit_rw_pct) 또는 기본내부등급법(PD·매출로 계산, 선택 열, 없으면 고정)
 GRADES = ["투자등급", "투기등급·무등급"]
 CSA_KINDS = ["없음", "VM", "VM+IM"]
@@ -29,7 +31,7 @@ LGD = 0.60   # 마스터에 없는 항목: 고정
 PARAM_FIELDS = ["capital_ratio", "hurdle_after_tax", "tax_rate", "ftp_spread", "ftp_spread_krw", "kva_funding_spread",
                 "kva_funding", "recognise_fba", "ba_cva_marginal_factor", "im_funding_spread", "op_risk_bic",
                 "op_risk_ilm", "processing_cost_krw", "rate_vol_scale",
-                "rate_mean_reversion", "n_paths"]
+                "rate_mean_reversion", "n_paths", "bond_vm_haircut", "bond_funding_spread"]
 
 
 def data_dir() -> Path:
@@ -88,6 +90,11 @@ def check_row(row: dict) -> str:
     vm = str(row.get("vm_ccy") or "").strip().upper()
     if vm and vm not in VM_CCYS:
         return f"VM 담보 통화는 {' / '.join(VM_CCYS)} 중 하나 (빈 칸이면 USD)"
+    coll = vm_collateral(row)
+    if coll not in VM_COLLATERALS:
+        return f"VM 담보 종류는 {' / '.join(VM_COLLATERALS)} 중 하나 (빈 칸이면 현금)"
+    if coll == "채권" and str(row.get("csa", "")).replace(" ", "") == "없음":
+        return "채권 담보는 CSA가 VM 또는 VM+IM일 때만"
     try:
         sales = parse_sales(row.get("sales_eok"))
     except ValueError:
@@ -95,6 +102,11 @@ def check_row(row: dict) -> str:
     if sales is not None and not (math.isfinite(sales) and sales >= 0.0):
         return "매출(억원)은 0 이상의 유한한 숫자"
     return ""
+
+
+def vm_collateral(row: dict) -> str:
+    """VM 담보 종류 칸 (빈 칸·없는 열 = 현금). 7열·10열 옛 파일은 모두 현금이다."""
+    return str(row.get("vm_collateral") or "").strip() or "현금"
 
 
 def is_dealer(row: dict) -> bool:
@@ -159,6 +171,7 @@ def save_master(rows: dict) -> int:
 
     - 읽지 못한 행은 지우지 않고 원문 그대로 이어 쓴다. 같은 이름의 정상 행이 rows에 있으면(고친 것이므로) 옛 원문은 뺀다.
     - MASTER_COLS 밖의 열(비고 등)은 파일 머리줄·행에 있는 것을 그대로 이어 쓴다.
+    - 열은 MASTER_COLS 11개 + 그 밖의 열. 7열·10열 옛 파일도 11열로 쓰고, VM 담보 종류 현금은 빈 칸이다 (M37).
     - 기존 파일은 쓰기 전에 counterparties.csv.bak으로 복사해 둔다 (직전 저장본 하나).
     """
     p = master_path()
@@ -171,8 +184,9 @@ def save_master(rows: dict) -> int:
     with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
         w = csv.DictWriter(f, MASTER_COLS + extra, extrasaction="ignore", restval="")
         w.writeheader()
-        for r in rows.values():
-            w.writerow({**r, "dealer_line": "Y" if is_dealer(r) else "N"})
+        for r in rows.values():   # VM 담보 종류 현금은 빈 칸으로 쓴다
+            w.writerow({**r, "dealer_line": "Y" if is_dealer(r) else "N",
+                        "vm_collateral": "" if vm_collateral(r) == "현금" else vm_collateral(r)})
         for r in kept:
             w.writerow(r)
     if p.exists():
@@ -188,6 +202,8 @@ def counterparty(row: dict) -> Counterparty:
     ccy = str(row.get("vm_ccy") or "").strip().upper()
     if ccy in VM_CCYS:
         csa = replace(csa, ccy=ccy)
+    if vm_collateral(row) == "채권":   # 차감률은 None -> 관리자 파라미터 bond_vm_haircut (M37)
+        csa = replace(csa, vm_collateral="bond")
     irb = (row.get("rw_method") or "고정") == "IRB"
     sales = parse_sales(row.get("sales_eok"))   # check_row를 통과한 행이므로 숫자 또는 빈 칸
     return Counterparty(row["name"], float(row["credit_rw_pct"]) / 100, cva, float(row["pd_pct"]) / 100, LGD,
@@ -264,7 +280,7 @@ def calc_record(deal, run, be, params: BankParams, meta: dict) -> dict:
     deal: 거래 묶음(client_trade, client, dealer), run: 기본 계산 결과, be: 손익분기, meta: 화면 쪽 입력(시장·라인피 등).
     """
     def cp(c):
-        return {"key": pseudonym(c.name), "csa": [c.csa.vm, c.csa.im, c.csa.ccy], "credit_rw": c.credit_rw,
+        return {"key": pseudonym(c.name), "csa": [c.csa.vm, c.csa.im, c.csa.ccy, c.csa.vm_collateral], "credit_rw": c.credit_rw,
                 "cva_rw": c.cva_rw, "pd": c.pd, "lgd": c.lgd, "irb": c.irb}
 
     ct = deal.client_trade

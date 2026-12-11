@@ -122,6 +122,7 @@ class Trade:
 # 적격 CCP에 대한 청산회원 거래익스포져의 SA-CCR 최소 리스크 담보기간 (영업일). 별표3 296.사: 장외파생상품은 10영업일
 # (267.카.(2)의 중앙청산거래 5영업일에 대한 특칙). CCP IM 보유기간(BankParams.ccp_im_mpor_days)과는 다른 값이다.
 CCP_REG_MPOR_DAYS = 10
+VM_COLLATERAL_KINDS = ("cash", "bond")   # CSA.vm_collateral 값 (M37)
 
 
 @dataclass
@@ -132,6 +133,16 @@ class CSA:
     im_haircut: float = 0.04     # 받은 IM(채권) 담보차감률 (NICA에 반영)
     ccy: str = "USD"             # VM 담보 통화 (조달 스프레드 선택)
     ccp: bool = False            # 적격 CCP: 은행이 IM 일방 납부(VaR 근사), CVA 자본 면제, 신용 RW 2%
+    vm_collateral: str = "cash"  # VM 담보 종류 (M37): "cash" 현금 | "bond" 채권 (양방향 채권, 받은 (1-h)·낸 (1+h))
+    vm_haircut: float | None = None   # 채권 VM 담보차감률 h. None이면 BankParams.bond_vm_haircut
+
+    def __post_init__(self):
+        if self.vm_collateral not in VM_COLLATERAL_KINDS:
+            raise ValueError(f"VM 담보 종류는 {' / '.join(VM_COLLATERAL_KINDS)} 중 하나 (받은 값: {self.vm_collateral})")
+        if self.vm_collateral == "bond" and (not self.vm or self.ccp):
+            raise ValueError("채권 VM 담보는 VM CSA(CCP 아님)일 때만")
+        if self.vm_haircut is not None and not 0.0 <= self.vm_haircut < 1.0:
+            raise ValueError("채권 VM 담보차감률은 0 이상 1 미만")
 
 
 @dataclass
@@ -175,6 +186,8 @@ class BankParams:
     ba_cva_ds: float = 0.65
     ba_cva_alpha: float = 1.4
     im_funding_spread: float = 0.0       # 낸 IM 조달 비용 (MVA)
+    bond_vm_haircut: float = 0.04        # 채권 VM 담보차감률 h (M37): SA-CCR RC = max(h|V| - NICA, 0). 상대별 CSA.vm_haircut이 우선
+    bond_funding_spread: float = 0.0     # 채권 VM 담보 상대 몫 조달 필요액의 조달 스프레드 (M37, 기본 0 = FTP 0)
     # 운영위험 자본 (신 표준방법 근사, M28): 첫날 이익 D가 영업지수 BI의 금융 요소에 op_risk_years년 동안 D / op_risk_years씩 들어간다.
     # 추가 운영위험 자본 = BI 한계계수(BIC) x ILM x D / op_risk_years. KVA에 (h - r)로 반영 ("KVA (운영위험)")
     op_risk_bic: float = 0.15            # BI 한계계수 (신 표준방법 BIC 구간 계수. 기본 15%, 0이면 미반영)
@@ -203,6 +216,8 @@ class BankParams:
                 errs.append(f"{name}은 0 이상")
         if self.op_risk_years < 1:
             errs.append("운영위험 BI 평균 기간은 1년 이상")
+        if not 0.0 <= self.bond_vm_haircut < 1.0:
+            errs.append("채권 VM 담보차감률은 0% 이상 100% 미만")
         return errs
 
     def ftp_for(self, ccy: str) -> float:
@@ -223,6 +238,13 @@ class Deal:
     dealer: Counterparty
     upfront_krw: float = 0.0     # 고객·딜러가 거래일에 현금으로 내는 수수료 (원)
     solve_on: str = "client"     # 손익분기 조정 다리: "client" = 고객 수취 다리, "hedge" = 헤지 지급 다리
+
+
+def vm_haircut(csa: CSA, p: BankParams) -> float:
+    """SA-CCR에 쓰는 VM 담보차감률 (M37). VM이 아니거나 현금이면 0, 채권이면 CSA 값(없으면 BankParams.bond_vm_haircut)."""
+    if not csa.vm or csa.vm_collateral != "bond":
+        return 0.0
+    return p.bond_vm_haircut if csa.vm_haircut is None else csa.vm_haircut
 
 
 def collateral_discount(cp: Counterparty | None) -> str | None:

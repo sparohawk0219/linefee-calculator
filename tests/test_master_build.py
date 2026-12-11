@@ -55,4 +55,27 @@ c.ok("공공기관 '나' 미확인: RW 20, 꼬리표, 업종 공공", e["credit_
 c.ok("공공기관은 일반 기업 행으로 중복되지 않음", sum(1 for r in rows if r["name"].startswith("공공기관")) == 2)
 c.ok("ext_rw: 35조 BBB 50, 37조 A 50, 낮은 등급 150", mb.ext_rw("BBB-", "35") == 50 and mb.ext_rw("A+", "37") == 50
      and mb.ext_rw("CCC", "35") == 150)
+print("VM 담보 종류 (M37): fi_csa 3원소·2원소, COLS_OUT = MASTER_COLS")
+from ui.store import MASTER_COLS  # noqa: E402
+c.ok("COLS_OUT == MASTER_COLS", mb.COLS_OUT == MASTER_COLS)
+c.ok("모든 행에 vm_collateral 칸, 2원소 fi_csa·딜러·그 밖의 행은 빈 칸", all("vm_collateral" in r for r in rows)
+     and all(r["vm_collateral"] == "" for r in rows))
+c.ok("예시 규칙 파일에 3원소 fi_csa", any(len(v) == 3 for v in rules["fi_csa"].values()))
+for third, want in (("채권", "채권"), ("현금", ""), ("", "")):
+    r3 = dict(rules, fi_csa={"F1": ["VM", "USD", third]})
+    rows3, _, _ = mb.build(PD, dealers, fi, customers, r3)
+    g3 = next(r for r in rows3 if r["name"].startswith("금융기관 F"))
+    c.ok(f"fi_csa 3원소 '{third}' -> vm_collateral '{want}'", g3["vm_collateral"] == want and g3["csa"] == "VM"
+         and g3["vm_ccy"] == "USD")
+r3 = dict(rules, fi_csa={"F1": ["VM+IM", "USD", "채권"]})
+rows3, _, _ = mb.build(PD, dealers, fi, customers, r3)
+import tempfile  # noqa: E402
+out = Path(tempfile.mkdtemp(prefix="mb_")) / "m.csv"
+mb.write_master(rows3, out)
+import csv  # noqa: E402
+with open(out, encoding="utf-8-sig", newline="") as f:
+    rd = csv.DictReader(f)
+    hdr, got = rd.fieldnames, list(rd)
+c.ok("write_master: 11열 머리줄, 채권 한 행", hdr == MASTER_COLS
+     and sum(r["vm_collateral"] == "채권" for r in got) == 1)
 c.finish()

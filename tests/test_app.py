@@ -346,6 +346,64 @@ def test_callable_ui():
           and any("콜 가능한 지급일이 없음" in e.value for e in at.error))
 
 
+def test_bond_collateral():
+    print("채권 VM 담보 (M37): 마스터 편집·파라미터·계산 결과")
+    at = login(new_app())
+    # (a) 관리자 마스터 편집: VM 담보 종류 선택, 표의 VM 담보 칸, 저장 파일 11열
+    at.text_input(key="adm_m_name").set_value("보험사 H")
+    at.selectbox(key="adm_m_csa").set_value("VM")
+    at.number_input(key="adm_m_rw").set_value(30.0)
+    at.selectbox(key="adm_m_sector").set_value("금융기관(정부보증 금융 포함)")
+    at.selectbox(key="adm_m_coll").set_value("채권").run()
+    button(at, "추가·수정").click().run()
+    tbl = next(d.value for d in at.dataframe if "VM 담보" in d.value.columns)
+    check("표에 VM 담보 칸, 보험사 H는 채권, CSA 없음 행은 빈 칸",
+          tbl.set_index("이름").loc["보험사 H", "VM 담보"] == "채권" and tbl.set_index("이름").loc["기업 C", "VM 담보"] == "")
+    at.text_input(key="adm_m_name").set_value("기업 X")
+    at.selectbox(key="adm_m_csa").set_value("없음").run()
+    at.selectbox(key="adm_m_coll").set_value("채권").run()
+    button(at, "추가·수정").click().run()
+    check("CSA 없음 + 채권은 거부", any("채권 담보는 CSA가 VM 또는 VM+IM일 때만" in e.value for e in at.error))
+    # (b) 사이드바 두 파라미터
+    check("채권 파라미터 기본값 (차감률 4%, 스프레드 0bp)", num(at, "채권 VM 담보차감률 (%)").value == 4.0
+          and num(at, "채권 담보 조달 스프레드 (bp)").value == 0.0)
+    num(at, "채권 VM 담보차감률 (%)").set_value(5.0).run()
+    num(at, "채권 담보 조달 스프레드 (bp)").set_value(10.0).run()
+    button(at, "저장").click().run()
+    hdr = (Path(DATA_DIR) / "counterparties.csv").read_text(encoding="utf-8-sig").splitlines()
+    cols = hdr[0].split(",")
+    check("저장 파일 11열, 맨 끝 vm_collateral, 보험사 H 채권", len(cols) == 11 and cols[-1] == "vm_collateral"
+          and any(l.startswith("보험사 H,") and l.endswith(",채권") for l in hdr[1:]))
+    from ui import store
+    sp = store.load_params()
+    check("채권 파라미터 저장·다시 읽기 (5%, 10bp)", abs(sp.bond_vm_haircut - 0.05) < 1e-12
+          and abs(sp.bond_funding_spread - 0.0010) < 1e-12)
+    fresh = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "app.py"), default_timeout=600)
+    fresh.secrets["admin_password"] = ADMIN_PW
+    fresh = login(fresh.run())
+    check("새 세션 사이드바에 저장한 값", num(fresh, "채권 VM 담보차감률 (%)").value == 5.0
+          and num(fresh, "채권 담보 조달 스프레드 (bp)").value == 10.0)
+    fresh.selectbox(key="adm_m_pick").set_value("보험사 H").run()
+    check("보험사 H를 고르면 VM 담보 종류가 채권으로 채워진다", fresh.selectbox(key="adm_m_coll").value == "채권")
+    # (c) 임시 마스터의 채권 고객으로 계산
+    at = AppTest.from_file(str(Path(__file__).resolve().parent.parent / "app.py"), default_timeout=600)
+    at.secrets["admin_password"] = ADMIN_PW
+    at.run()
+    at.selectbox(key="preset").set_value("USD/KRW 5년 CCS (기업)").run()
+    at.selectbox(key="cl_name").set_value("보험사 H").run()
+    at.selectbox(key="dl_name").set_value("딜러 B").run()
+    check("고객 캡션 'CSA: VM (채권 담보)'", any(c.value == "CSA: VM (채권 담보)" for c in at.caption))
+    res = calc(at)
+    r = res["base"]
+    check("계산에 채권 CSA·저장한 파라미터", res["deal"].client.csa.vm_collateral == "bond"
+          and abs(r.params.bond_funding_spread - 0.0010) < 1e-12)
+    check("결과 비용에 'FVA (채권 담보)' (양수, 10bp)", r.costs.get("FVA (채권 담보)", 0.0) > 0)
+    check("손익 내역 표에 '(-) FVA (채권 담보)'", any("(-) FVA (채권 담보)" in list(d.value.get("항목", []))
+                                                  for d in at.dataframe if hasattr(d.value, "get")))
+    check("파라미터 요약에 채권 두 값", any("채권 VM 담보차감률 5.0%" in c.value and "채권 담보 조달 스프레드 10bp" in c.value
+                                     for c in at.caption))
+
+
 def test_validate_params():
     print("BankParams.problems (L-013)")
     check("기본값은 문제 없음", BankParams().problems() == [])
@@ -354,6 +412,7 @@ def test_validate_params():
     check("한계계수 음수 거부", BankParams(ba_cva_marginal_factor=-0.1).problems() != [])
     check("변동성 배수 음수 거부", BankParams(rate_vol_scale=-1.0).problems() != [])
     check("kappa 음수는 검사하지 않음", BankParams(rate_mean_reversion=-0.05).problems() == [])
+    check("채권 VM 담보차감률 100% 거부 (M37)", BankParams(bond_vm_haircut=1.0).problems() != [])
 
 
 if __name__ == "__main__":
@@ -374,5 +433,6 @@ if __name__ == "__main__":
     test_master_rename()
     test_no_vm_csa_tag()
     test_default_grade()
+    test_bond_collateral()
     print("실패: " + (", ".join(FAILS) if FAILS else "없음"))
     sys.exit(1 if FAILS else 0)

@@ -112,4 +112,39 @@ if __name__ == "__main__":
     check("기록 실패해도 예외 없이 False", store.log_calculation(rec) is False)
     cp_.rmdir()
     check("직렬화 못 하는 값도 False", store.log_calculation({"x": object()}) is False)
+    check("기록 csa에 VM 담보 종류 (M37)", rec["input"]["dealer"]["csa"] == [True, True, "USD", "cash"])
+
+    print("VM 담보 종류 칸 vm_collateral (M37)")
+    check("MASTER_COLS 11개, 맨 끝 vm_collateral", len(store.MASTER_COLS) == 11 and store.MASTER_COLS[-1] == "vm_collateral")
+    check("채권 행 통과", store.check_row(row(vm_collateral="채권")) == "")
+    check("현금·빈 칸 통과", store.check_row(row(vm_collateral="현금")) == "" and store.check_row(row()) == "")
+    check("그 밖의 값 거부", "VM 담보 종류" in store.check_row(row(vm_collateral="금")))
+    check("CSA 없음 + 채권 거부", store.check_row(row(csa="없음", vm_collateral="채권"))
+          == "채권 담보는 CSA가 VM 또는 VM+IM일 때만")
+    cb = store.counterparty(row(vm_collateral="채권", csa="VM+IM", vm_ccy="USD"))
+    check("counterparty: 채권 -> CSA(vm_collateral='bond', 차감률 None = 관리자 파라미터)",
+          cb.csa.vm and cb.csa.im and cb.csa.vm_collateral == "bond" and cb.csa.vm_haircut is None)
+    check("counterparty: 빈 칸 -> 현금", store.counterparty(row()).csa.vm_collateral == "cash")
+    old7 = ["name", "grade", "pd_pct", "csa", "dealer_line", "credit_rw_pct", "ba_cva_sector"]
+    for cols in (old7, store.MASTER_COLS[:10]):
+        write([{k: v for k, v in row(name=n).items() if k in cols} for n in ("p", "q")], cols)
+        rows, bads, _ = store.load_master()
+        check(f"옛 {len(cols)}열 파일: 오류 0, 모두 현금", bads == [] and len(rows) == 2
+              and all(store.counterparty(r).csa.vm_collateral == "cash" for r in rows.values()))
+        store.save_master(rows)
+        cols2, out = read()
+        check(f"옛 {len(cols)}열 파일 저장 -> 11열, 현금은 빈 칸", cols2 == store.MASTER_COLS
+              and all(r["vm_collateral"] == "" for r in out))
+    rows = {"p": row(name="p", vm_collateral="채권"), "q": row(name="q", vm_collateral="현금")}
+    store.save_master(rows)
+    cols2, out = read()
+    back, bads, _ = store.load_master()
+    check("11열 저장 왕복: 채권 유지, 현금은 빈 칸으로", cols2 == store.MASTER_COLS and bads == []
+          and [r["vm_collateral"] for r in out] == ["채권", ""]
+          and store.counterparty(back["p"]).csa.vm_collateral == "bond"
+          and store.counterparty(back["q"]).csa.vm_collateral == "cash")
+    check("PARAM_FIELDS에 채권 두 값", {"bond_vm_haircut", "bond_funding_spread"} <= set(store.PARAM_FIELDS))
+    store.save_params(_rep(BankParams(), bond_vm_haircut=0.06, bond_funding_spread=0.0005))
+    got = store.load_params()
+    check("채권 파라미터 저장·다시 읽기", got.bond_vm_haircut == 0.06 and got.bond_funding_spread == 0.0005)
     sys.exit(1 if FAILS else 0)

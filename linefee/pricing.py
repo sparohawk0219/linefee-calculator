@@ -2,13 +2,18 @@
 
 비용 (모두 원화 현재가치, 시간 적분은 시뮬레이션 격자의 사다리꼴 규칙)
     E/L  = LGD x int EE(t) x D(t) x dS(t),  S(t) = (1 - PD)^t,  EE = E[max(V,0)] (무담보)
-    FVA  = s x int E[B(t)] x D(t) dt            (조달이익 인정 시: 해석적, 오늘 커브의 선도가치)
-         = s x int (E[max(B,0)] - 0) x D dt     (불인정 시: 시뮬레이션)
-           B(t) = 조달 필요액 = sum_{무담보 상대방} V_cp(t) - G(t)
-           G(t) = 첫날 이익 중 아직 미수로 남은 부분 (자본으로 조달된 것으로 봄, KVA와 일관)
+    조달 필요액 B = B_현금 + B_채권, 몫별로 스프레드를 붙여 따로 합산한다 (M37)
+    FVA (조달)      = s x int E[B_현금(t)] x D(t) dt        (조달이익 인정 시: 해석적, 오늘 커브의 선도가치)
+                    = s x int E[max(B_현금,0)] x D dt       (불인정 시: 시뮬레이션)
+    FVA (채권 담보) = s_b x int E[B_채권(t)] x D(t) dt      (인정 시: 해석적. 콜러블은 경로 평균)
+                    = s_b x int E[max(B_채권,0)] x D dt     (불인정 시: 시뮬레이션). 채권 VM 상대가 있을 때만 생기는 항목
+           B_현금(t) = sum_{무담보 상대방} V_cp(t) - G(t)
+           B_채권(t) = sum_{채권 VM 상대방} V_cp(t)   (채권은 딜러 현금 VM에 바로 쓸 수 없어 조달 필요에 들어간다)
+           G(t) = 첫날 이익 중 아직 미수로 남은 부분 (자본으로 조달된 것으로 봄, KVA와 일관). 현금 몫에서만 뺀다
                 = [V_고객(0) + V_헤지(0) + min(upfront, 0)] x 남은 비율(t)   (engine.remaining_value_ratio)
            s = 헤지 담보 통화의 조달 스프레드 (FTP - CSA 담보 이자)
-           VM 상대방은 담보 = 시가라 B에 들어가지 않는다. 거래일 기준으로
+           s_b = 채권 담보 조달 스프레드 (BankParams.bond_funding_spread, 기본 0 = FTP 0)
+           현금 VM 상대방은 담보 = 시가라 B에 들어가지 않는다. 거래일 기준으로
              BTB 헤지(오프마켓):   B(0) = 딜러에 낸 VM
              시장가 헤지:          B(0) = 0
            받은 upfront 현금은 자본(첫날 이익)이며 조달을 대체하는 효과는 KVA에서만 반영한다.
@@ -36,7 +41,7 @@ from simm import PARAMS as SIMM_PARAMS
 
 from . import callable as cl
 from .regcap import capital_paths, ccp_im_profile, im_profile, sa_ccr_ead
-from .trade import BankParams, Counterparty, Deal, Trade, collateralised, untradable
+from .trade import BankParams, Counterparty, Deal, Trade, collateralised, untradable, vm_haircut
 
 
 def market_hedge(client_trade: Trade, m: MarketData, dealer: Counterparty | None = None,
@@ -180,6 +185,9 @@ class Run:
     ee: dict | None = None                     # "고객"·"딜러" -> 시점별 E[max(V, 0)] (원, 담보 전). 은행 관리회계 E/L 비교용 (bank_el)
     alive: np.ndarray | None = None            # 콜러블: 시점별 콜 전 비율 (시뮬레이션 측도). 콜 없는 거래는 None
     call: dict | None = None                   # 콜러블: {"times": 콜일, "prob": 누적 콜 확률, "sigma": 보정 sigma, "kappa": kappa}
+    fund_bond_expected: np.ndarray | None = None   # E[B_채권] 채권 VM 상대 몫 조달 필요액 (해석적, 콜러블은 경로 평균). M37
+    fund_bond_need: np.ndarray | None = None       # E[max(B_채권, 0)] (시뮬레이션)
+    ftp_bond: float | None = None                  # 채권 담보 조달 스프레드. 채권 VM 상대가 없으면 위 둘과 함께 None
     params: BankParams = field(repr=False, default=None)
 
     def _sum(self, prefix: str) -> float:
@@ -328,6 +336,7 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
     unc = np.zeros_like(values["고객"])
     unc_fwd = np.zeros_like(times)
     im_dealer = np.zeros_like(times)
+    unc_bond = unc_bond_fwd = None         # 채권 VM 상대 몫 (M37). 채권 상대가 있을 때만 만든다
     for name, cp, tr in parties:
         v = values[name]
         end = ends[id(tr)]
@@ -349,7 +358,7 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
             unc_fwd += v.mean(axis=0)
             continue
         nf = accreted_factor(tr, m, times, average=True) if any(l.kind == "zero" for l in tr.legs) else None
-        ead = sa_ccr_ead(v, tr, times, s.fx, cp.csa, im_recv, end, nf)
+        ead = sa_ccr_ead(v, tr, times, s.fx, cp.csa, im_recv, end, nf, vm_haircut=vm_haircut(cp.csa, p))
         if alive_paths is not None:
             ead = ead * alive_paths
         cap = capital_paths(ead, cp, times, p, end)
@@ -366,6 +375,11 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
             mva = float(im_post * p.im_funding_spread * disc @ trap)
             costs[f"MVA ({name} IM)"] = mva
             path_cost += mva
+            if cp.csa.vm_collateral == "bond":   # 채권 VM (M37): 그 가치는 채권 몫 조달 필요액에 들어간다
+                if unc_bond is None:
+                    unc_bond, unc_bond_fwd = np.zeros_like(v), np.zeros_like(times)
+                unc_bond += v
+                unc_bond_fwd += v.mean(axis=0) if callable_deal else trade_forward_value(tr, m, times)
         else:
             unc += v
             unc_fwd += v.mean(axis=0) if callable_deal else trade_forward_value(tr, m, times)
@@ -406,6 +420,22 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
         fva = float(fva_path.mean())
         path_cost += fva_path
     costs["FVA (조달)"] = fva
+    bond = {}
+    if unc_bond is not None:   # 채권 VM 상대 몫 (M37): 현금 몫과 따로, 채권 담보 조달 스프레드로
+        wd_b = disc * trap * p.bond_funding_spread
+        if p.recognise_fba:
+            fva_b = float(unc_bond_fwd @ wd_b)
+            if callable_deal:
+                path_cost += unc_bond @ wd_b
+            else:
+                path_cost += fva_b
+        else:
+            fva_b_path = np.maximum(unc_bond, 0) @ wd_b
+            fva_b = float(fva_b_path.mean())
+            path_cost += fva_b_path
+        costs["FVA (채권 담보)"] = fva_b
+        bond = dict(fund_bond_expected=unc_bond_fwd, fund_bond_need=np.maximum(unc_bond, 0).mean(axis=0),
+                    ftp_bond=p.bond_funding_spread)
 
     day1 = v0c + v0h + deal.upfront_krw
     # 운영위험 자본 (M28, L-090): 첫날 이익이 BI를 N년 동안 D/N 올린다. 결정적이라 자체 격자(주 단위)로 적분한다
@@ -436,6 +466,7 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
         call=({"times": cp_res.sol.calls, "prob": cp_res.call_prob, "sigma": cp_res.sol.lgm.sigma,
                "kappa": cp_res.sol.lgm.kappa} if callable_deal else None),
         kappa=dict(s.kappa), tied_capital=tied.mean(axis=0), receivable_rate=r_d, op_times=op_t, op_capital=op_k, op_rate=op_r,
+        **bond,
     )
 
 
@@ -538,21 +569,28 @@ def annual_pnl(r: Run) -> list[dict]:
     """관리회계 기준 연도별 손익 (첫날 이익 인식, 이후 FVA 기대 비용, 할인 없음).
 
     FVA 비용: 구간 [t_i, t_i+1]의 사다리꼴 값을 구간 시작 연도에 넣는다. 조달이익 인정 시 E[B](해석적),
-    불인정 시 E[max(B,0)].
+    불인정 시 E[max(B,0)]. 채권 VM 상대가 있으면 채권 몫(E[B_채권] 또는 E[max(B_채권,0)]) x 채권 담보 조달 스프레드를 더한다 (M37).
     """
     p = r.params
     t, dt = r.times, np.diff(r.times)
     b = r.fund_expected if p.recognise_fba else r.fund_need
     seg = (b[:-1] + b[1:]) / 2 * dt * r.ftp
+    seg_b = None
+    if r.ftp_bond is not None:
+        bb = r.fund_bond_expected if p.recognise_fba else r.fund_bond_need
+        seg_b = (bb[:-1] + bb[1:]) / 2 * dt * r.ftp_bond
     rows = []
     years = max(1, int(np.ceil(t[-1] - 0.05)))   # 결제 지연으로 생긴 며칠짜리 끝 구간은 마지막 해에 합친다
     year_of = np.minimum(np.floor(t[:-1] + 1e-9), years - 1)
     for y in range(years):
         sel = year_of == y
+        fva = float(seg[sel].sum())
+        if seg_b is not None:
+            fva += float(seg_b[sel].sum())
         rows.append({
             "연도": y + 1,
             "첫날 이익": r.day1 if y == 0 else 0.0,
-            "FVA 비용": -float(seg[sel].sum()),
+            "FVA 비용": -fva,
             "평균 RWA": float(np.mean(sum(r.rwa.values())[:-1][sel])),
             "평균 필요자본": float(np.mean(r.total_capital[:-1][sel])),
         })

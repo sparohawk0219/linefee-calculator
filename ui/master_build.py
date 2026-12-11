@@ -9,7 +9,8 @@
 규칙 파일 키:
   inputs: pd_xlsx(PD표 엑셀, 시트 'PD정보'), dealers, fi_ratings, customers (csv 경로; 상대경로는 --root 기준)
   pd_overrides: {"등급|열": PD(소수)}   M19 표 오타 정정
-  fi_csa: {고객 id: [CSA, VM통화]}      딜러가 아닌 금융기관 고객의 ISDA CSA
+  fi_csa: {고객 id: [CSA, VM통화] 또는 [CSA, VM통화, 담보종류]}   딜러가 아닌 금융기관 고객의 ISDA CSA.
+          담보종류는 "채권" | "현금" | 빈 칸(= 현금). 채권이면 vm_collateral 칸이 "채권"이다 (M37). 딜러 행·그 밖의 행은 빈 칸
   alias: {고객 파일 표기: 딜러 행 이름}  같은 법인 묶음 (L-045)
   public: {이름: [구분, RW%, 확인 여부, 근거]}, public_fin: [이름], public_name_hint: {이름: 고객 파일 검색어}
   exclude: {이름: 사유}, extra_rows: [행 dict]
@@ -29,7 +30,8 @@ TEC = "기술·통신"
 HLT = "보건·유틸리티·전문기술서비스"
 OTH = "기타"
 GOV = "국가·중앙은행·MDB"
-COLS_OUT = ["name", "grade", "pd_pct", "csa", "dealer_line", "credit_rw_pct", "ba_cva_sector", "vm_ccy", "rw_method", "sales_eok"]
+COLS_OUT = ["name", "grade", "pd_pct", "csa", "dealer_line", "credit_rw_pct", "ba_cva_sector", "vm_ccy", "rw_method", "sales_eok",
+            "vm_collateral"]   # = ui.store.MASTER_COLS
 COARSE = {"AA": "AA2", "A+": "A+2", "A-": "A-2"}   # M16b: 옛 등급(세분 없음) -> 세분 등급 대체, 꼬리표로 갱신 필요 표시
 IG = ["AAA", "AA", "AA1", "AA2", "AA3", "A+", "A+1", "A+2", "A+3", "A-", "A-1", "A-2", "A-3", "BBB+", "BBB", "BBB-"]
 PUB_COL = "공공및비영리단체"
@@ -94,6 +96,7 @@ def build(pd: dict, dealers: list, fi: dict, customers: list, rules: dict):
         r.setdefault("vm_ccy", "")
         r.setdefault("rw_method", "고정")
         r.setdefault("sales_eok", "")
+        r.setdefault("vm_collateral", "")
         rows.append(r)
 
     dnames = {d["name"] for d in dealers}
@@ -127,10 +130,12 @@ def build(pd: dict, dealers: list, fi: dict, customers: list, rules: dict):
             f = fi[c["id"]]
             g = COARSE.get(brr, brr)
             p = pd.get((g, "LDP")) or pd.get((brr, "금융기관"))
-            fcsa, fccy = dcsa_by.get(nm) or fi_csa.get(c["id"], ("없음", ""))   # L-041: ISDA 실제 계약
+            fcsa, fccy, *coll = dcsa_by.get(nm) or fi_csa.get(c["id"], ("없음", ""))   # L-041: ISDA 실제 계약
+            coll = coll[0] if coll else ""   # 담보 종류 (M37): 3번째 원소. 현금·빈 칸은 빈 칸으로 쓴다
             add(name=name + (" [외부등급 없음]" if not f["standard"] else "") + (" [등급 갱신 필요]" if brr in COARSE else ""),
                 grade="투자등급" if brr in IG else "투기등급·무등급", pd_pct=round(p * 100, 4), csa=fcsa,
-                dealer_line="N", credit_rw_pct=ext_rw(f["standard"], f["article"]), ba_cva_sector=FIN, vm_ccy=fccy)
+                dealer_line="N", credit_rw_pct=ext_rw(f["standard"], f["article"]), ba_cva_sector=FIN, vm_ccy=fccy,
+                vm_collateral="" if coll in ("", "현금") else coll)
             continue
         if not brr:
             skipped.append((nm, "등급 없음"))

@@ -427,7 +427,7 @@ def cp_pick(key: str, title: str, names: list, master: dict) -> Counterparty:
     name = st.selectbox(title, names, key=key, index=None, placeholder=f"{title} 선택 (필수)")
     if name is None:
         return None
-    st.caption(f"CSA: {master[name]['csa']}")
+    st.caption(f"CSA: {master[name]['csa']}" + (" (채권 담보)" if store.vm_collateral(master[name]) == "채권" else ""))
     flags = {"등급 갱신 필요": "옛 등급 체계(세분 전)라 가운데 등급의 PD로 임시 계산합니다. 거래 전 재평가 등급으로 바꾸세요.",
              "32조 구분 확인 필요": "공공기관 위험가중치 구분(별표3 32조)이 확인되지 않아 보수적으로 20%를 씁니다.",
              "외부등급 없음": "외부 신용등급이 없어 무등급 위험가중치를 씁니다.",
@@ -627,6 +627,14 @@ with st.sidebar:
                                    help="은행 CVA 포트폴리오 대비 증분. 완전 분산이면 0.5(rho)")
         im_spread = st.number_input("낸 IM 조달 스프레드 (bp)", value=round(sp.im_funding_spread * 1e4, 6), step=1.0,
                                     key="adm_im_spread")
+        bond_h = st.number_input("채권 VM 담보차감률 (%)", value=round(sp.bond_vm_haircut * 100, 6), min_value=0.0,
+                                 max_value=99.9, step=0.5, key="adm_bond_haircut",
+                                 help="마스터 VM 담보 종류가 채권인 상대(M37): 받은 채권 (1 - h), 낸 채권 (1 + h)로 보고 "
+                                      "SA-CCR RC = max(h x |시가| - NICA, 0). 기본 4% (받은 IM과 같음)")
+        bond_sp = st.number_input("채권 담보 조달 스프레드 (bp)", value=round(sp.bond_funding_spread * 1e4, 6), step=1.0,
+                                  key="adm_bond_spread",
+                                  help="채권 VM 담보 상대(M37)의 시가는 조달 필요액에 들어가고 이 스프레드로 FVA를 붙인다 "
+                                       "('FVA (채권 담보)'). 기본 0 = FTP 0")
         op_bic = st.number_input("운영위험 BI 한계계수 BIC (%)", value=round(sp.op_risk_bic * 100, 6), min_value=0.0,
                                  step=1.0, key="adm_op_bic",
                                  help="신 표준방법: 첫날 이익이 영업지수(BI)를 3년간 첫날 이익/3씩 올린다고 보고, "
@@ -660,6 +668,7 @@ with st.sidebar:
             ftp_spread=ftp / 1e4, ftp_spread_krw=ftp_krw / 1e4, kva_funding_spread=kva_sp / 1e4,
             kva_funding="krw_irs" if kva_curve.startswith("원화 IRS") else "krw_ccs", recognise_fba=fba,
             ba_cva_marginal_factor=marginal, im_funding_spread=im_spread / 1e4, op_risk_bic=op_bic / 100,
+            bond_vm_haircut=bond_h / 100, bond_funding_spread=bond_sp / 1e4,
             op_risk_ilm=op_ilm, processing_cost_krw=proc_cost, rate_vol_scale=vol_scale,
             rate_mean_reversion=kappa, n_paths=n_paths)
 
@@ -685,7 +694,7 @@ VM_BLANK = "(빈 칸: USD)"
 def _blank_row() -> dict:
     return {"name": "", "grade": store.GRADES[0], "pd_pct": 0.0, "csa": store.CSA_KINDS[0], "dealer_line": "N",
             "credit_rw_pct": 100.0, "ba_cva_sector": list(BA_CVA_RW)[0], "vm_ccy": "", "rw_method": store.RW_METHODS[0],
-            "sales_eok": ""}
+            "sales_eok": "", "vm_collateral": ""}
 
 
 def on_pick():
@@ -698,6 +707,7 @@ def on_pick():
     ss["adm_m_vm"] = (row.get("vm_ccy") or "").strip().upper() or VM_BLANK
     ss["adm_m_rwm"] = row.get("rw_method") or store.RW_METHODS[0]
     ss["adm_m_sales"] = str(row.get("sales_eok") or "")
+    ss["adm_m_coll"] = store.vm_collateral(row)
 
 
 def on_apply():
@@ -705,7 +715,8 @@ def on_apply():
            "csa": ss["adm_m_csa"], "dealer_line": "Y" if ss["adm_m_dealer"] else "N",
            "credit_rw_pct": ss["adm_m_rw"], "ba_cva_sector": ss["adm_m_sector"],
            "vm_ccy": "" if ss["adm_m_vm"] == VM_BLANK else ss["adm_m_vm"], "rw_method": ss["adm_m_rwm"],
-           "sales_eok": ss["adm_m_sales"].strip()}
+           "sales_eok": ss["adm_m_sales"].strip(),
+           "vm_collateral": "" if ss["adm_m_coll"] == store.VM_COLLATERALS[0] else ss["adm_m_coll"]}
     why = store.check_row(row)
     if why:
         ss["_adm_msg"] = ("error", why)
@@ -761,6 +772,7 @@ if admin:
                                                        else float(r["credit_rw_pct"])),
                                     "매출 (억원)": str(r.get("sales_eok") or ""),
                                     "VM 통화": (r.get("vm_ccy") or "").upper() or "USD",
+                                    "VM 담보": store.vm_collateral(r) if r["csa"] != "없음" else "",
                                     "BA-CVA 업종": r["ba_cva_sector"]} for r in draft.values()]),
                      hide_index=True, width="stretch",
                      column_config={"연 PD (%)": st.column_config.NumberColumn(format="%.4f")})
@@ -785,6 +797,10 @@ if admin:
         d2.text_input("매출 (억원, 빈 칸 가능)", key="adm_m_sales", help="IRB 중소기업 상관계수 조정에 쓴다. 천 단위 쉼표 가능")
         d3.selectbox("VM 담보 통화", [VM_BLANK, *store.VM_CCYS], key="adm_m_vm",
                      help="ISDA CSA 적격담보 통화. 빈 칸이면 USD (FVA 조달 스프레드 선택에 쓴다)")
+        e1, _e2, _e3 = st.columns(3)
+        e1.selectbox("VM 담보 종류", store.VM_COLLATERALS, key="adm_m_coll",
+                     help="ISDA CSA 적격담보 종류. 채권이면 SA-CCR 담보차감률과 채권 담보 조달 스프레드를 쓴다 (M37). "
+                          "CSA가 VM 또는 VM+IM일 때만. 현금은 빈 칸으로 저장")
         st.checkbox("딜러 라인 (헤지 딜러로 쓴다)", key="adm_m_dealer")
         b1, b2, b3, b4 = st.columns(4)
         b1.button("추가·수정", key="adm_m_apply", on_click=on_apply)
@@ -977,7 +993,7 @@ with left:
                     ss["dl_name"] = None
                 dealer = cp_pick("dl_name", "헤지 딜러", dl_names, master)
                 if dealer is not None and dealer.csa.vm:   # VM 담보 통화는 마스터(ISDA CSA 적격담보) 기준
-                    st.caption(f"VM 담보 {dealer.csa.ccy} 현금"
+                    st.caption(f"VM 담보 {dealer.csa.ccy} {'채권' if dealer.csa.vm_collateral == 'bond' else '현금'}"
                                + (" (CD 커브로 할인)" if dealer.csa.ccy == "KRW" else ""))
         st.caption({"ccp": "헤지는 CCP 청산 Par 거래. 계산 시 미러 거래의 고정금리를 조정해 거래일 가치 0으로 만든다.",
                     "btb": "헤지는 고객 거래와 같은 조건(라인피 제외)의 딜러 양자 거래. 넘어온 오프마켓만큼 거래일에 VM 지급.",
@@ -1331,7 +1347,9 @@ def render_result(res: dict):
             f"금리 변동성 배수 x{rp.rate_vol_scale:g}, 경로 수 {rp.n_paths:,}, BA-CVA 한계계수 {rp.ba_cva_marginal_factor:g}, "
             f"FTP USD {rp.ftp_spread * 1e4:.0f}bp / KRW {rp.ftp_spread_krw * 1e4:.0f}bp, IM 조달 스프레드 {rp.im_funding_spread * 1e4:.0f}bp, "
             f"FBA {'인정' if rp.recognise_fba else '불인정'}, 운영위험 BIC {rp.op_risk_bic:.0%} x ILM {rp.op_risk_ilm:g} / {rp.op_risk_years}년, "
-            f"건당 처리 비용 {rp.processing_cost_krw:,.0f}원")
+            f"건당 처리 비용 {rp.processing_cost_krw:,.0f}원"
+            + (f", 채권 VM 담보차감률 {rp.bond_vm_haircut:.1%}, 채권 담보 조달 스프레드 {rp.bond_funding_spread * 1e4:.0f}bp (M37)"
+               if r.ftp_bond is not None else ""))
         st.caption(f"몬테카를로 표준오차: 자본비용 반영 손익 ±{r.net_se / OKU:,.2f}억 (±{abs(conv(r.net_se)):.2f} {UL}), "
                    f"경로 {rp.n_paths:,}개 (대조 난수). 손익분기는 라인피가 고객 익스포저나 딜러 VM을 바꾸므로 같은 난수로 "
                    "다시 계산해 찾았다. "

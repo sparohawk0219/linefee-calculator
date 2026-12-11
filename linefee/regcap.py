@@ -56,14 +56,17 @@ def addon_before_mf(trade: Trade, times: np.ndarray, fx_paths: dict, end: float,
 
 
 def sa_ccr_ead(value: np.ndarray, trade: Trade, times: np.ndarray, fx_paths: dict,
-               csa: CSA, im_received: np.ndarray, end: float, notional_factor: np.ndarray | None = None) -> np.ndarray:
+               csa: CSA, im_received: np.ndarray, end: float, notional_factor: np.ndarray | None = None,
+               vm_haircut: float = 0.0) -> np.ndarray:
     """(경로 x 시점) EAD (원화). 경로별 RC·승수로 계산한다 (기대 EAD는 경로 평균).
 
     마지막 지급 시점 t = end에서는 결제 직전 가치를 쓴다: 무담보는 RC만 남고(MF = 0) CVA는 M = 0으로 0.
-    담보 상계 집합은 RC = 0이고 add-on도 0으로 둔다(EAD 0).
+    현금 VM 상계 집합은 RC = 0이고 add-on도 0으로 둔다(EAD 0).
     무담보: RC = max(V, 0), MF = sqrt(min(잔존만기, 1년)), 잔존만기 하한 10영업일 (267.카.(1)). 만기 시점 노드는 MF = 0
     담보(VM, 임계치 0, 정산 지연 0): C = V → RC = max(-NICA, TH + MTA - NICA, 0) = 0,
           MF = 1.5 x sqrt(MPOR / 250)
+    채권 VM (vm_haircut = h > 0, M37): 양방향 채권. 받은 채권은 (1 - h), 낸 채권은 (1 + h)로 평가하므로 V - C = h|V|.
+          x = h|V| - NICA,  RC = max(x, 0),  초과담보 = x. 마지막 지급 노드에도 RC가 남는다 (add-on은 0)
     승수 = min(1, 0.05 + 0.95 x exp((V - C - NICA) / (2 x 0.95 x AddOn)))
     EAD = 1.4 x (RC + 승수 x AddOn)
     """
@@ -75,8 +78,12 @@ def sa_ccr_ead(value: np.ndarray, trade: Trade, times: np.ndarray, fx_paths: dic
         mf = np.where(remaining > 1e-9, 1.5 * np.sqrt(csa.reg_mpor_days / 250), 0.0)
         nica = im_received * (1 - csa.im_haircut) if csa.im else np.zeros_like(times)
         addon = base * mf[None, :]
-        excess = -np.broadcast_to(nica[None, :], addon.shape)
-        rc = np.zeros_like(addon)
+        if vm_haircut > 0:   # 채권 VM (M37): 담보차감률만큼 담보가 모자란다
+            excess = vm_haircut * np.abs(value) - nica[None, :]
+            rc = np.maximum(excess, 0.0)
+        else:
+            excess = -np.broadcast_to(nica[None, :], addon.shape)
+            rc = np.zeros_like(addon)
     else:
         mf = np.sqrt(np.minimum(floor_remaining(remaining), 1.0))
         addon = base * mf[None, :]
