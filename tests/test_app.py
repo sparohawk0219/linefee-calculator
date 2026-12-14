@@ -139,6 +139,57 @@ def test_leg_booking():
           not at.exception and abs(ss["cr_amt"] / 50.0 - fwd) > 1e-3)
 
 
+def test_irs_booking():
+    print("IRS·OIS 부킹: 시장가로 채우기 (스프레드 0, 시장 파 금리)")
+    import json
+    q = json.loads(SNAPSHOT.read_text(encoding="utf-8"))
+    at = new_app()
+    ss = at.session_state
+    at.radio(key="product").set_value("KRWIRS").run()
+    at.number_input(key="mat").set_value(5.0).run()
+    at.number_input(key="irs_spread").set_value(30.0).run()
+    at.number_input(key="irs_rate").set_value(9.0).run()
+    button(at, "시장가로 채우기").click().run()
+    check(f"원화 IRS 5년: 스프레드 0, 고정금리 = 시장 호가 ({ss['irs_rate']:.4f} vs {q['krw_irs']['5Y']:.4f}%)",
+          not at.exception and ss["irs_spread"] == 0.0 and abs(ss["irs_rate"] - q["krw_irs"]["5Y"]) < 0.005)
+    at.radio(key="product").set_value("USDOIS").run()
+    at.number_input(key="mat").set_value(3.0).run()
+    at.number_input(key="irs_rate").set_value(0.0).run()
+    button(at, "시장가로 채우기").click().run()
+    check(f"달러 OIS 3년: 고정금리 = 시장 호가 ({ss['irs_rate']:.4f} vs {q['usd_ois']['3Y']:.4f}%)",
+          not at.exception and abs(ss["irs_rate"] - q["usd_ois"]["3Y"]) < 0.005)
+
+
+def test_ux_fixes():
+    print("사용성 점검 후속: 만기 범위, 금리 형태 변경, 예시 칸, 계산 막힘 안내, 관리자 저장 표시")
+    at = new_app()
+    ss = at.session_state
+    at.selectbox(key="preset").set_value("USD/KRW 5년 CCS (기업)").run()
+    at.radio(key="cp_kind").set_value("fixed").run()
+    check("달러 다리를 SOFR 변동에서 고정으로 바꾸면 고정금리를 시장 금리로 채움 (0%로 남지 않음)",
+          ss["cp_kind"] == "fixed" and ss["cp_rate"] > 1.0)
+    at.radio(key="product").set_value("KRWIRS").run()
+    check("상품을 바꾸면 예시 칸은 '직접 입력 중'(빈 값)", ss["preset"] is None and not at.exception)
+    at.number_input(key="mat").set_value(31.0).run()
+    check("만기 31년: 칸 아래 한국어 오류, 예외 없음",
+          not at.exception and any("0.25~30년" in e.value for e in at.error))
+    button(at, "계산").click().run()
+    check("만기 범위 밖이면 계산하지 않고 결과 영역에 할 일 목록",
+          "result" not in ss and any("계산하지 못했습니다" in e.value and "만기" in e.value for e in at.error))
+    at.number_input(key="mat").set_value(5.0).run()
+    button(at, "계산").click().run()
+    check("상대방을 안 고르고 계산: 결과 영역에 목록으로 한 번, 고객 칸에 '고르세요'",
+          sum("고객을 고르지 않았습니다" in e.value for e in at.error) == 1
+          and any("고객을(를) 고르세요" in c.value for c in at.caption))
+    check("IRS 시장가로 채우기는 테두리 버튼", next(b for b in at.button if b.label == "시장가로 채우기").proto.type == "secondary")
+    adm = login(new_app())
+    button(adm, "삭제").click().run()
+    check("아무 상대방도 고르지 않고 삭제: 먼저 고르라는 안내", any("지울 상대방을 먼저" in e.value for e in adm.error))
+    num(adm, "세율 (%)").set_value(30.0).run()
+    check("사이드바 파라미터를 바꾸면 '저장하지 않은 변경' 표시",
+          any("저장하지 않은 변경이 있습니다" in c.value for c in adm.caption))
+
+
 def test_product_roundtrip():
     print("상품 CCS -> IRS -> CCS 두 다리 입력 유지 (L-012)")
     at = new_app()
@@ -195,7 +246,7 @@ def test_admin_save_changes_general():
     num(at, "CET1 목표비율 (%)").set_value(14.0).run()
     r0 = calc(at)
     check("저장 전에는 계산에 쓰이지 않는다 (기본 13%)", abs(r0["params"].capital_ratio - 0.13) < 1e-12)
-    button(at, "저장").click().run()
+    button(at, "마스터·파라미터 저장").click().run()
     check("저장 성공 안내", any("저장했습니다" in s.value for s in at.success))
     check("bank_params.json이 생긴다", (Path(DATA_DIR) / "bank_params.json").exists())
     plog = (Path(DATA_DIR) / "params_log.jsonl").read_text(encoding="utf-8")
@@ -210,7 +261,7 @@ def test_admin_save_changes_general():
     bad = login(new_app())
     num(bad, "세율 (%)").set_value(99.9).run()
     num(bad, "CET1 목표비율 (%)").set_value(10.0).run()
-    button(bad, "저장").click().run()
+    button(bad, "마스터·파라미터 저장").click().run()
     check("범위 안의 값은 저장된다 (세율 99.9%)", (Path(DATA_DIR) / "bank_params.json").exists())
 
 
@@ -227,7 +278,7 @@ def test_master():
     at.selectbox(key="adm_m_sector").set_value("기술·통신").run()
     button(at, "추가·수정").click().run()
     check("추가하고 저장하기 전에는 고객 목록에 안 나온다", "기업 G" not in at.selectbox(key="cl_name").options)
-    button(at, "저장").click().run()
+    button(at, "마스터·파라미터 저장").click().run()
     check("마스터 추가·저장 후 cl_name 선택지에 나온다", "기업 G" in at.selectbox(key="cl_name").options)
     check("counterparties.csv가 생긴다", (Path(DATA_DIR) / "counterparties.csv").exists())
     at.selectbox(key="cl_name").set_value("기업 G").run()
@@ -238,13 +289,13 @@ def test_master():
     at.selectbox(key="adm_m_grade").set_value("투기등급·무등급")
     at.number_input(key="adm_m_pd").set_value(0.8).run()
     button(at, "추가·수정").click().run()
-    button(at, "저장").click().run()
+    button(at, "마스터·파라미터 저장").click().run()
     at.selectbox(key="cl_name").set_value("기업 C").run()
     c = calc(at)["deal"].client
     check("수정한 등급·PD가 계산에 쓰인다 (PD 0.8%)", abs(c.pd - 0.008) < 1e-12)
     at.selectbox(key="adm_m_pick").set_value("기업 G").run()
     button(at, "삭제").click().run()
-    button(at, "저장").click().run()
+    button(at, "마스터·파라미터 저장").click().run()
     check("삭제 후 고객 목록에서 사라진다", "기업 G" not in at.selectbox(key="cl_name").options)
     at.text_input(key="adm_m_name").set_value("").run()
     button(at, "추가·수정").click().run()
@@ -266,7 +317,7 @@ def test_master_rename():
           and at.text_input(key="adm_m_sales").value == "1200")
     at.text_input(key="adm_m_name").set_value("기업 I2").run()
     button(at, "추가·수정").click().run()
-    button(at, "저장").click().run()
+    button(at, "마스터·파라미터 저장").click().run()
     rows = {r.split(",")[0]: r.split(",") for r in (Path(DATA_DIR) / "counterparties.csv").read_text(
         encoding="utf-8-sig").splitlines()[1:]}
     check("이름을 바꾸면 옛 행은 교체되고 새 행이 IRB·매출·비고를 이어받는다",
@@ -415,7 +466,7 @@ def test_bond_collateral():
     check("채권 VM 담보차감률 기본 0%, 조달 스프레드 칸은 없다", num(at, "채권 VM 담보차감률 (%)").value == 0.0
           and not any("채권 담보 조달" in w.label for w in at.number_input))
     num(at, "채권 VM 담보차감률 (%)").set_value(5.0).run()
-    button(at, "저장").click().run()
+    button(at, "마스터·파라미터 저장").click().run()
     hdr = (Path(DATA_DIR) / "counterparties.csv").read_text(encoding="utf-8-sig").splitlines()
     cols = hdr[0].split(",")
     check("저장 파일 11열, 맨 끝 vm_collateral, 보험사 H 채권", len(cols) == 11 and cols[-1] == "vm_collateral"
@@ -476,6 +527,8 @@ if __name__ == "__main__":
     test_ccf_reference()
     test_product_roundtrip()
     test_leg_booking()
+    test_irs_booking()
+    test_ux_fixes()
     test_callable_ui()
     test_param_ranges()
     test_roles()
