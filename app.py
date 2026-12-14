@@ -284,6 +284,21 @@ def set_client_par():
 LEG_FIELDS = ("ccy", "amt", "kind", "rate", "spread", "freq", "dc", "fx_end")
 LEG_PAIR = {"cr_": "cp_", "cp_": "cr_", "hr_": "hp_", "hp_": "hr_"}
 CCY_DC = {"KRW": "ACT/365", "JPY": "ACT/365", "USD": "ACT/360"}   # 통화를 바꿀 때 채우는 일수 계산 관행
+# 통화를 바꿀 때 채우는 연 지급 횟수 (통화, 금리 형태): 원화 분기, 달러 SOFR 변동 분기·달러 고정(OIS) 연 1회, 엔(TONA) 연 1회
+CCY_FREQ = {("KRW", "fixed"): 4, ("USD", "float"): 4, ("USD", "fixed"): 1, ("JPY", "fixed"): 1, ("JPY", "float"): 1}
+
+
+def _apply_conv(prefix: str):
+    """다리 하나에 그 통화·금리 형태의 시장 관행(일수 계산, 연 지급 횟수)을 채운다."""
+    ss = st.session_state
+    ccy, kind = ss.get(prefix + "ccy"), ss.get(prefix + "kind", "fixed")
+    ss[prefix + "dc"] = CCY_DC.get(ccy, ss.get(prefix + "dc", "ACT/365"))
+    ss[prefix + "freq"] = CCY_FREQ.get((ccy, kind), ss.get(prefix + "freq", 1))
+
+
+def on_leg_kind_change(prefix: str):
+    """금리 형태를 바꾸면 지급 횟수를 그 관행으로 (달러는 고정 연 1회, SOFR 변동 분기)."""
+    _apply_conv(prefix)
 
 
 def _krw_per_unit(ccy: str, other: str, m, fwd: bool) -> float:
@@ -315,16 +330,19 @@ def sync_notional(src: str):
 
 
 def on_leg_ccy_change(prefix: str):
-    """다리 통화를 바꾸면: 일수 계산 관행(USD는 SOFR 변동)을 채우고, 짝 다리 명목을 기준으로 이 다리 명목을 다시 환산한다."""
+    """다리 통화를 바꾸면: 금리 형태(USD는 SOFR 변동)와 시장 관행(일수 계산, 지급 횟수)을 채우고,
+    짝 다리 명목을 기준으로 이 다리 명목을 다시 환산한다. 통화쌍이 바뀌므로 짝 다리의 관행도 새 시장에 맞춘다."""
     ss = st.session_state
     if prefix in ("cr_", "cp_"):
         clear_counterparties()
     ccy = ss[prefix + "ccy"]
-    ss[prefix + "dc"] = CCY_DC.get(ccy, ss.get(prefix + "dc", "ACT/365"))
     if ccy == "KRW":
         ss[prefix + "kind"] = "fixed"
     elif ccy == "USD" and ss.get("product") == "CCS":
         ss[prefix + "kind"] = "float"
+    _apply_conv(prefix)
+    if ss.get("product") == "CCS":
+        _apply_conv(LEG_PAIR[prefix])
     sync_notional(LEG_PAIR[prefix])
     if prefix in ("cr_", "cp_") and ss.get("product") == "CCS" and ss.get("cr_ccy") != ss.get("cp_ccy"):
         fill_market()   # 통화가 바뀌면 옛 금리는 의미가 없다: 새 통화의 시장 조건으로 채운다
@@ -463,6 +481,7 @@ def leg_inputs(prefix: str, title: str, note: str, direction: str, product: str)
     if ss.get(prefix + "kind") not in kinds:
         ss[prefix + "kind"] = "fixed"
     kind = c[2].radio("금리 형태", kinds, key=prefix + "kind", horizontal=True,
+                      on_change=on_leg_kind_change, args=(prefix,),
                       format_func=lambda k: "고정" if k == "fixed" else ("SOFR" if ccy == "USD" else "TONA") + " 변동")
     d = st.columns([1.5, 1, 1, 1.2], vertical_alignment="bottom")
     if kind == "fixed":

@@ -102,16 +102,16 @@ def test_leg_booking():
     krw = ss["cr_amt"]
     at.selectbox(key="cp_ccy").set_value("USD").run()
     usd_from_krw = ss["cp_amt"]
-    check("통화를 USD로 바꾸면 SOFR 변동·ACT/360, 원화 다리는 그대로",
-          ss["cp_kind"] == "float" and ss["cp_dc"] == "ACT/360" and ss["cr_amt"] == krw and usd_from_krw > 0)
+    check("통화를 USD로 바꾸면 SOFR 변동·ACT/360·분기, 원화 다리는 명목 그대로·관행은 분기 ACT/365",
+          ss["cp_kind"] == "float" and ss["cp_dc"] == "ACT/360" and ss["cp_freq"] == 4 and ss["cr_amt"] == krw
+          and usd_from_krw > 0 and ss["cr_freq"] == 4 and ss["cr_dc"] == "ACT/365")
     at.number_input(key="cp_amt").set_value(100.0).run()
     check("USD 100백만 -> 원화 다리 (같은 현물 호가로 왕복)", abs(ss["cr_amt"] / 100 * usd_from_krw - krw) < 0.05)
     check("통화를 바꾸면 시장 조건으로 자동 채움 (USD 변동 스프레드 0)", ss["cp_spread"] == 0.0 and ss["cr_rate"] > 0)
     at.radio(key="cp_kind").set_value("fixed").run()
+    check("달러 다리를 고정으로 바꾸면 연 1회 지급 (OIS 관행)", ss["cp_freq"] == 1 and ss["cp_dc"] == "ACT/360")
     at.number_input(key="cp_rate").set_value(0.0).run()
     at.number_input(key="mat").set_value(5.0).run()
-    at.selectbox(key="cp_freq").set_value(1).run()
-    at.selectbox(key="cp_dc").set_value("ACT/360").run()
     button(at, "시장가로 채우기").click().run()
     import json
     usd5 = json.loads(SNAPSHOT.read_text(encoding="utf-8"))["usd_ois"]["5Y"]
