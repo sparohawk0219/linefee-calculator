@@ -92,6 +92,53 @@ def test_param_ranges():
     check("직접 입력 kappa는 min 없음 (음수 허용, L-010)", num(at, "금리 평균회귀 (연, 모든 통화)").min is None)
 
 
+def test_leg_booking():
+    print("통화스왑·FX 선도 부킹 도우미: 명목 연동, 통화 관행, 방향 바꾸기, 시장가 금리")
+    at = new_app()
+    ss = at.session_state
+    jpy = ss["cr_amt"] / ss["cp_amt"]   # 예시: 원화 다리 = 엔 다리 x 현물 호가
+    at.number_input(key="cp_amt").set_value(200.0).run()
+    check("엔 다리 200억엔 -> 원화 다리 현물 환산", ss["cp_ccy"] == "JPY" and abs(ss["cr_amt"] - 200 * jpy) < 1e-3)
+    krw = ss["cr_amt"]
+    at.selectbox(key="cp_ccy").set_value("USD").run()
+    usd_from_krw = ss["cp_amt"]
+    check("통화를 USD로 바꾸면 SOFR 변동·ACT/360, 원화 다리는 그대로",
+          ss["cp_kind"] == "float" and ss["cp_dc"] == "ACT/360" and ss["cr_amt"] == krw and usd_from_krw > 0)
+    at.number_input(key="cp_amt").set_value(100.0).run()
+    check("USD 100백만 -> 원화 다리 (같은 현물 호가로 왕복)", abs(ss["cr_amt"] / 100 * usd_from_krw - krw) < 0.05)
+    check("통화를 바꾸면 시장 조건으로 자동 채움 (USD 변동 스프레드 0)", ss["cp_spread"] == 0.0 and ss["cr_rate"] > 0)
+    at.radio(key="cp_kind").set_value("fixed").run()
+    at.number_input(key="cp_rate").set_value(0.0).run()
+    at.number_input(key="mat").set_value(5.0).run()
+    at.selectbox(key="cp_freq").set_value(1).run()
+    at.selectbox(key="cp_dc").set_value("ACT/360").run()
+    button(at, "시장가로 채우기").click().run()
+    import json
+    usd5 = json.loads(SNAPSHOT.read_text(encoding="utf-8"))["usd_ois"]["5Y"]
+    check(f"고정대 고정: USD 고정 다리 = 달러 OIS 5년 시장 금리 ({ss['cp_rate']:.4f} vs {usd5:.4f}%)",
+          not at.exception and abs(ss["cp_rate"] - usd5) < 0.005)
+    krw_ff = ss["cr_rate"]
+    check("고정대 고정: 원화 다리도 시장 금리 (0이나 USD 금리 쪽으로 쏠리지 않음)", 1.0 < krw_ff < usd5)
+    button(at, "시장가로 채우기").click().run()
+    check("시장가로 채우기는 다시 눌러도 같은 값", ss["cr_rate"] == krw_ff)
+    r = {k: ss[k] for k in ("cr_ccy", "cr_amt", "cp_ccy", "cp_amt")}
+    button(at, "방향 바꾸기").click().run()
+    check("방향 바꾸기: 두 다리 맞바꿈", (ss["cr_ccy"], ss["cr_amt"], ss["cp_ccy"], ss["cp_amt"])
+          == (r["cp_ccy"], r["cp_amt"], r["cr_ccy"], r["cr_amt"]))
+    at.toggle(key="leg_link").set_value(False).run()
+    before = ss["cp_amt"]
+    at.number_input(key="cr_amt").set_value(50.0).run()
+    check("연동을 끄면 짝 다리는 그대로", ss["cp_amt"] == before)
+    at.toggle(key="leg_link").set_value(True).run()
+    at.selectbox(key="preset").set_value("USD/KRW 1년 FX 선도 (기업)").run()
+    fwd = ss["cr_amt"] / ss["cp_amt"]
+    at.number_input(key="cp_amt").set_value(50.0).run()
+    check("FX 선도: 외화 금액을 바꾸면 원화 금액은 시장 선도환율로", abs(ss["cr_amt"] / 50.0 - fwd) < 1e-3)
+    at.number_input(key="mat").set_value(0.5).run()
+    check("FX 선도: 만기를 바꾸면 원화 금액을 그 만기 선도환율로 다시 채움",
+          not at.exception and abs(ss["cr_amt"] / 50.0 - fwd) > 1e-3)
+
+
 def test_product_roundtrip():
     print("상품 CCS -> IRS -> CCS 두 다리 입력 유지 (L-012)")
     at = new_app()
@@ -428,6 +475,7 @@ if __name__ == "__main__":
     test_validate_params()
     test_ccf_reference()
     test_product_roundtrip()
+    test_leg_booking()
     test_callable_ui()
     test_param_ranges()
     test_roles()

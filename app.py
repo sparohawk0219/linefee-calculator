@@ -50,7 +50,7 @@ _reload_engine_if_changed()
 from linefee.market import (LEGACY_SNAPSHOT, SNAPSHOT, fetch, load, load_legacy,  # noqa: E402  (다시 읽은 뒤 이름을 묶는다)
                             snapshot_guide, swaption_mtimes)
 from linefee.bank_el import bank_el  # noqa: E402
-from linefee.engine import KAPPA_FLOOR, trade_value_today  # noqa: E402
+from linefee.engine import KAPPA_FLOOR, leg_annuity_krw, leg_value_today, trade_value_today  # noqa: E402
 from linefee.pricing import (Run, annual_pnl, breakeven, fee_unit_pv, market_gap,  # noqa: E402
                              market_hedge, par_client, run)
 from linefee import callable as cl  # noqa: E402
@@ -281,9 +281,106 @@ def set_client_par():
             ss["cr_spread"] = round(leg.rate * 1e4, 4)
 
 
+LEG_FIELDS = ("ccy", "amt", "kind", "rate", "spread", "freq", "dc", "fx_end")
+LEG_PAIR = {"cr_": "cp_", "cp_": "cr_", "hr_": "hp_", "hp_": "hr_"}
+CCY_DC = {"KRW": "ACT/365", "JPY": "ACT/365", "USD": "ACT/360"}   # 통화를 바꿀 때 채우는 일수 계산 관행
+
+
+def _krw_per_unit(ccy: str, other: str, m, fwd: bool) -> float:
+    """외화 1단위의 원화 값. FX 선도(고객 다리)는 그 만기의 시장 선도환율, 그 밖은 현물 호가."""
+    if not fwd or ccy == "KRW" or other != "KRW":
+        return m.spot_quote[ccy]
+    ss = st.session_state
+    u = UNIT[ccy][0]
+    probe = Trade([Leg("KRW", u * m.spot_quote[ccy], "receive"), Leg(ccy, u, "pay")], ss["mat"], "FXFWD")
+    return par_client(probe, m).legs[0].notional / u
+
+
+def sync_notional(src: str):
+    """명목 연동: src 다리 명목으로 짝 다리 명목을 채운다 (통화스왑은 현물환율, FX 선도는 시장 선도환율).
+    채운 뒤에도 직접 고칠 수 있다. 연동을 끄면 아무것도 하지 않는다."""
+    ss = st.session_state
+    if not ss.get("leg_link", True) or ss.get("product") not in ("CCS", "FXFWD"):
+        return
+    if ss["product"] == "FXFWD" and src in ("hr_", "hp_"):   # FX 선도 헤지 직접 입력은 실제 체결 환율이라 연동하지 않는다
+        return
+    dst = LEG_PAIR[src]
+    a, b = ss.get(src + "ccy"), ss.get(dst + "ccy")
+    m = get_market(MARKETS[ss["market_src"]])
+    if a == b or a not in m.spot_quote or b not in m.spot_quote:
+        return
+    fwd = ss["product"] == "FXFWD" and src in ("cr_", "cp_")
+    won = ss.get(src + "amt", 0.0) * UNIT[a][0] * _krw_per_unit(a, b, m, fwd)
+    ss[dst + "amt"] = round(won / _krw_per_unit(b, a, m, fwd) / UNIT[b][0], 4)
+
+
+def on_leg_ccy_change(prefix: str):
+    """다리 통화를 바꾸면: 일수 계산 관행(USD는 SOFR 변동)을 채우고, 짝 다리 명목을 기준으로 이 다리 명목을 다시 환산한다."""
+    ss = st.session_state
+    if prefix in ("cr_", "cp_"):
+        clear_counterparties()
+    ccy = ss[prefix + "ccy"]
+    ss[prefix + "dc"] = CCY_DC.get(ccy, ss.get(prefix + "dc", "ACT/365"))
+    if ccy == "KRW":
+        ss[prefix + "kind"] = "fixed"
+    elif ccy == "USD" and ss.get("product") == "CCS":
+        ss[prefix + "kind"] = "float"
+    sync_notional(LEG_PAIR[prefix])
+    if prefix in ("cr_", "cp_") and ss.get("product") == "CCS" and ss.get("cr_ccy") != ss.get("cp_ccy"):
+        fill_market()   # 통화가 바뀌면 옛 금리는 의미가 없다: 새 통화의 시장 조건으로 채운다
+
+
+def swap_legs(a: str = "cr_", b: str = "cp_"):
+    """두 다리의 조건을 맞바꾼다 (은행 수취 ↔ 지급). 고객 방향을 반대로 잘못 넣었을 때."""
+    ss = st.session_state
+    for f in LEG_FIELDS:
+        ss[a + f], ss[b + f] = ss.get(b + f), ss.get(a + f)
+
+
+def _own_par_rate(trade: Trade, idx: int, m) -> float:
+    """고정 다리 하나의 자국 통화 시장 금리: 같은 일정·명목의 변동 다리(SOFR·TONA, 스프레드 0)와 가치가 같아지는 고정금리.
+    원금 교환은 양쪽이 같아 상쇄된다. 할인은 이 다리의 통화스왑 할인 커브."""
+    leg = trade.legs[idx]
+    t0 = trade.bumped(idx, -leg.rate)                          # 금리 0인 고정 다리
+    legs = list(trade.legs)
+    legs[idx] = replace(leg, kind="float", rate=0.0)
+    tf = replace(trade, legs=legs)
+    return (leg_value_today(tf.legs[idx], tf, m) - leg_value_today(t0.legs[idx], t0, m)) \
+        / (leg.sign * leg_annuity_krw(t0.legs[idx], t0, m))
+
+
+def fill_market():
+    """고객 거래(라인피 전)를 시장 조건으로 채운다. 한 다리에 모든 차이를 몰지 않는다.
+    통화스왑: 외화 고정 다리는 그 통화의 시장 고정금리(변동 대비 파), 변동 다리는 스프레드 0,
+    그 위에서 원화 다리(없으면 은행 수취 다리)를 거래 가치 0으로 푼다 = 시장 통화스왑 금리(베이시스 반영).
+    FX 선도: 원화 금액을 시장 선도환율로."""
+    ss = st.session_state
+    prod = ss["product"]
+    if prod != "CCS":
+        set_client_par()
+        return
+    m = get_market(MARKETS[ss["market_src"]])
+    pre = ("cr_", "cp_")
+    tr = Trade([_leg_from_state("cr_", "receive", prod), _leg_from_state("cp_", "pay", prod)], ss["mat"], prod)
+    solve = next((i for i, l in enumerate(tr.legs) if l.ccy == "KRW"), tr.leg("receive"))
+    for i, l in enumerate(tr.legs):
+        if i != solve:
+            tr = tr.bumped(i, (_own_par_rate(tr, i, m) if l.kind == "fixed" else 0.0) - l.rate)
+    leg = tr.legs[solve]
+    tr = tr.bumped(solve, -trade_value_today(tr, m) / (leg.sign * leg_annuity_krw(leg, tr, m)))
+    for i, l in enumerate(tr.legs):
+        if l.kind == "fixed":
+            ss[pre[i] + "rate"] = round(l.rate * 100, 6)
+        else:
+            ss[pre[i] + "spread"] = round(l.rate * 1e4, 4)
+
+
 def on_mat_change():
     if st.session_state.get("product") in IRS_CONV:
         set_irs_par()
+    elif st.session_state.get("product") == "FXFWD":   # 선도환율이 만기에 따라 바뀐다: 외화 다리 기준으로 원화 금액을 다시 채운다
+        ss = st.session_state
+        sync_notional("cp_" if ss.get("cr_ccy") == "KRW" else "cr_")
 
 
 def fx_quote_unit(trade: Trade) -> int:
@@ -317,7 +414,7 @@ def mirror_to_hedge():
     """헤지 직접 입력 칸을 고객 거래의 미러로 채운다 (은행 수취 다리 ↔ 지급 다리)."""
     ss = st.session_state
     for src, dst in (("cp_", "hr_"), ("cr_", "hp_")):
-        for f in ("ccy", "amt", "kind", "rate", "spread", "freq", "dc", "fx_end"):
+        for f in LEG_FIELDS:
             if src + f in ss:
                 ss[dst + f] = ss[src + f]
 
@@ -355,10 +452,10 @@ def leg_inputs(prefix: str, title: str, note: str, direction: str, product: str)
     ss = st.session_state
     st.markdown(f"<div class='leg'>{title}<span>{note}</span></div>", unsafe_allow_html=True)
     c = st.columns([1, 1.5, 1.5])
-    ccy = c[0].selectbox("통화", CCYS, key=prefix + "ccy",
-                         on_change=clear_counterparties if prefix in ("cr_", "cp_") else None)
+    ccy = c[0].selectbox("통화", CCYS, key=prefix + "ccy", on_change=on_leg_ccy_change, args=(prefix,))
     unit, label = UNIT[ccy]
-    amt = c[1].number_input(f"명목 ({label})", key=prefix + "amt", min_value=0.0, step=10.0, format="%.2f")
+    amt = c[1].number_input(f"명목 ({label})", key=prefix + "amt", min_value=0.0, step=10.0, format="%.2f",
+                            on_change=sync_notional, args=(prefix,))
     c[1].caption(f"= {money_ko(amt * unit, ccy)}")
     if product == "FXFWD":
         return Leg(ccy, amt * unit, direction, rate=0.0, final_exchange=True)
@@ -937,6 +1034,20 @@ with left:
         if is_irs:
             client_trade = irs_inputs(product)
         else:
+            ss.setdefault("leg_link", True)
+            t1, t2, t3 = st.columns([2.2, 1, 1.3], vertical_alignment="center")
+            t1.toggle("명목 연동 (" + ("시장 선도환율" if product == "FXFWD" else "현물환율") + ")", key="leg_link",
+                      help="한쪽 다리 명목이나 통화를 바꾸면 다른 다리 명목을 "
+                           + ("그 만기의 시장 선도환율로" if product == "FXFWD" else "현물 호가로")
+                           + " 채운다. 채운 뒤에도 직접 고칠 수 있다")
+            t2.button("방향 바꾸기", on_click=swap_legs, type="tertiary", help="은행 수취 다리와 지급 다리를 맞바꾼다")
+            t3.button("시장가로 채우기", on_click=fill_market, type="tertiary",
+                      help="라인피 전 고객 조건을 시장 조건으로: 외화 고정 다리는 그 통화의 시장 고정금리(SOFR·TONA 대비), "
+                           "변동 다리는 스프레드 0, 원화 다리는 시장 통화스왑 금리(베이시스 반영)로 채운다. "
+                           "FX 선도는 원화 금액을 시장 선도환율로. 통화를 바꾸면 자동으로 채운다. 라인피는 3번에서 따로 넣는다")
+            _fx = [c for c in (ss.get("cr_ccy"), ss.get("cp_ccy")) if c in m.spot_quote and c != "KRW"]
+            if _fx:
+                st.caption("현물 호가 " + ", ".join(f"1 {c} = {m.spot_quote[c]:,.4f}원" for c in dict.fromkeys(_fx)))
             leg_r = leg_inputs("cr_", "은행 수취 다리", "고객이 지급", "receive", product)
             leg_p = leg_inputs("cp_", "은행 지급 다리", "고객이 수취", "pay", product)
             client_trade = Trade([leg_r, leg_p], mat, product)
@@ -1002,6 +1113,8 @@ with left:
         hedge_trade = None
         if hedge_kind == "direct":
             st.button("고객 거래의 미러로 다시 채우기", on_click=mirror_to_hedge)
+            if product == "CCS" and ss.get("leg_link", True):
+                st.caption("헤지 다리도 명목 연동(현물환율)이 켜져 있다 (1번의 명목 연동을 따른다)")
             h_r = leg_inputs("hr_", "헤지 수취 다리", "딜러가 지급", "receive", product)
             h_p = leg_inputs("hp_", "헤지 지급 다리", "딜러가 수취", "pay", product)
             hedge_trade = Trade([h_r, h_p], mat, product)
