@@ -23,6 +23,10 @@
     KVA (운영위험) = int (h - r(t)) x K_op(t) x e^{-ht} dt,  K_op = CET1 목표비율 x 12.5 x BIC x ILM x max(D, 0) / N  (0 <= t < N년)
            신 표준방법 근사 (M28): 첫날 이익 D가 영업지수 BI의 금융 요소에 N(=3)년 평균으로 들어가 BI를 N년 동안 D/N 올린다.
     처리 비용 = 건당 처리·관리 비용 (원, 상수)
+    Mutual Break (M38): N년 이후 첫 지급일 t_b에 시장가로 정산(무조건 실행). 고객 쪽 조항이면(고객·둘 다) 남은 헤지도 해지해
+           고객·헤지의 가치·EAD·IM이 t_b 이후 0이 된다. 자본은 t_b 전에도 원래 만기 기준(break 불인정). 첫날 이익은 그대로
+           (정산가에 남은 수수료 가치가 들어 있다), 수수료가 붙은 거래가 정산되면 미수 G도 t_b에 0. 한쪽만이면
+           해지·재헤지 비용 = 연 bp x 원화 명목 x int_{t_b}^{T} D dt. 헤지 쪽만이면 재헤지가 같은 조건으로 이어진다고 근사.
 첫날 이익 = V_고객(0) + V_헤지(0) + upfront
 순마진   = 첫날 이익 - 비용 합계
 몬테카를로 표준오차: 순마진을 경로별 기여의 평균으로 쓰고(대조 난수면 짝 평균) 표준편차 / sqrt(경로 수).
@@ -182,6 +186,7 @@ class Run:
     ee: dict | None = None                     # "고객"·"딜러" -> 시점별 E[max(V, 0)] (원, 담보 전). 은행 관리회계 E/L 비교용 (bank_el)
     alive: np.ndarray | None = None            # 콜러블: 시점별 콜 전 비율 (시뮬레이션 측도). 콜 없는 거래는 None
     call: dict | None = None                   # 콜러블: {"times": 콜일, "prob": 누적 콜 확률, "sigma": 보정 sigma, "kappa": kappa}
+    mutual_break: dict | None = None           # Mutual Break (M38): {"at": N, "side": 조항 거래, "time": 정산 시점 t_b}
     params: BankParams = field(repr=False, default=None)
 
     def _sum(self, prefix: str) -> float:
@@ -293,6 +298,41 @@ class UntradableError(ValueError):
     """거래불가 상대방 (부도 등급, DECISIONS M25)."""
 
 
+BREAK_TOL = 0.05   # N년 지급일 찾기 허용 (년, 약 18일): 시작일 지연(T+2)·휴일 조정으로 지급일이 N년보다 조금 늦다
+
+
+def break_time(deal: Deal, m: MarketData) -> float:
+    """Mutual Break 정산 시점 t_b (년, 평가일 기준): 조항이 붙은 거래의 지급일 중 N년 - 허용 이후 첫 날 (M38).
+    지급일이 없으면(FX 선도) N년. 만기 전이 아니면 ValueError."""
+    mb = deal.mutual_break
+    tr = deal.client_trade if mb.on_client else deal.hedge_trade
+    if not mb.at < tr.maturity - 1e-9:
+        raise ValueError(f"Mutual Break 시점 {mb.at:g}년이 만기({tr.maturity:g}년) 전이 아닙니다")
+    pays = np.concatenate([m.schedule(tr, l).pay for l in tr.legs])
+    end = m.end_time(tr)
+    cand = pays[(pays >= mb.at - BREAK_TOL) & (pays < end - 1e-9)]
+    tb = float(cand.min()) if cand.size else float(mb.at)
+    if not tb < end - 1e-6:
+        raise ValueError(f"Mutual Break 시점 {mb.at:g}년이 만기({tr.maturity:g}년) 전이 아닙니다")
+    return tb
+
+
+def break_mask(times: np.ndarray, tb: float) -> np.ndarray:
+    """t_b까지 살아 있는 비율 (격자 노드별). 노드 j의 칸 [t_j - dt/2, t_j + dt/2] 중 t_b 앞 부분의 비율.
+    같은 간격 격자에서 사다리꼴 가중치와 곱하면 상수의 적분이 int_0^{t_b}와 정확히 같다 (t_b가 격자 사이여도 연속)."""
+    dt = times[1] - times[0]
+    return np.clip((tb - times) / dt + 0.5, 0.0, 1.0)
+
+
+def _break_cost(deal: Deal, m: MarketData, p: BankParams, tb: float) -> float:
+    """한쪽만 정산될 때 남는 헤지의 해지(고객 쪽) 또는 재헤지(헤지 쪽) 비용 (원). 연 bp x 원화 명목 x int_{t_b}^{T} D_KRW dt."""
+    tr = deal.hedge_trade
+    notional = max(abs(l.notional) * (1.0 if l.ccy == "KRW" else float(m.spot[l.ccy])) for l in tr.legs)
+    t = np.linspace(tb, m.end_time(tr), 201)
+    ann = float(m.disc["KRW"].df(t) @ _trap(t))
+    return p.break_cost_bp / 1e4 * notional * ann
+
+
 def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
     for cp in (deal.client, deal.dealer):
         if (why := untradable(cp)) is not None:
@@ -315,13 +355,26 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
 
     parties = [("고객", deal.client, deal.client_trade), ("딜러", deal.dealer, deal.hedge_trade)]
     callable_deal = deal.hedge_trade.call is not None
+    mb = deal.mutual_break
+    if mb is not None and (callable_deal or deal.client_trade.call is not None or deal.client_trade.form == "deposit"):
+        raise ValueError("Mutual Break는 콜러블·예금과 함께 쓸 수 없습니다")
+    tb = break_time(deal, m) if mb is not None else None
+    settle = break_mask(times, tb) if mb is not None else None
+    am = settle if mb is not None and mb.on_client else None   # 고객 정산이면 헤지도 해지: 둘 다 t_b 뒤 0
     if callable_deal:   # 콜러블 (M31): 딜러 최적 콜, 고객 동시 콜. 콜된 경로는 그 뒤 가치·EAD 0
         cp_res = cl.deal_paths(deal.client_trade, deal.hedge_trade, m, s, p)
         values, alive_paths = cp_res.values, cp_res.alive
     else:
         values = {name: trade_value_paths(tr, m, s) for name, _, tr in parties}
         alive_paths = None
+    raw_values = values
+    if am is not None:   # Mutual Break (M38): 정산 뒤 가치 0 (EAD는 정산 전 가치로 계산하고 비율을 곱한다)
+        values = {k: v * am[None, :] for k, v in values.items()}
     n_paths = values["고객"].shape[0]
+
+    def _fwd(tr):
+        f = trade_forward_value(tr, m, times)
+        return f * am if am is not None else f
 
     costs, capital, rwa = {}, {}, {}
     path_cost = np.zeros(n_paths)          # 경로별 비용 합 (표준오차용)
@@ -346,6 +399,9 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
                 im_post = im_recv = im_profile(tr, times, m, p.simm_version)
         else:
             im_post = im_recv = np.zeros_like(times)
+        im_ead = im_recv
+        if am is not None:
+            im_post, im_recv = im_post * am, im_recv * am
         if name == "딜러":
             im_dealer = path_mean(im_post) if im_post.ndim == 2 else im_post   # 화면 IM: 경로 평균 (콜된 경로 0 포함)
         if tr.form == "deposit":   # 예금은 파생이 아니다: 고객 신용·CVA 자본, E/L 없음. 조달(B)에는 들어간다 (M33)
@@ -353,9 +409,12 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
             unc_fwd += v.mean(axis=0)
             continue
         nf = accreted_factor(tr, m, times, average=True) if any(l.kind == "zero" for l in tr.legs) else None
-        ead = sa_ccr_ead(v, tr, times, s.fx, cp.csa, im_recv, end, nf, vm_haircut=vm_haircut(cp.csa, p))
+        # 만기 end는 원래 만기 (Mutual Break 불인정, M38): 정산 전에도 SA-CCR·BA-CVA 만기를 줄이지 않는다
+        ead = sa_ccr_ead(raw_values[name], tr, times, s.fx, cp.csa, im_ead, end, nf, vm_haircut=vm_haircut(cp.csa, p))
         if alive_paths is not None:
             ead = ead * alive_paths
+        if am is not None:
+            ead = ead * am[None, :]
         cap = capital_paths(ead, cp, times, p, end)
         for kind, key in (("신용", "ccr"), ("CVA", "cva")):
             label = f"{name} {kind}"
@@ -368,7 +427,7 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
         if cp.csa.vm:
             if cp.csa.vm_collateral == "bond":   # 채권 VM (M37): 조달은 무담보와 같다 (받은 채권은 레포 조달 불가)
                 unc += v
-                unc_fwd += v.mean(axis=0) if callable_deal else trade_forward_value(tr, m, times)
+                unc_fwd += v.mean(axis=0) if callable_deal else _fwd(tr)
             else:                                # 현금 VM: 담보 = 시가라 조달 필요액에 들어가지 않는다
                 vm_net += -v
             if im_post.ndim == 2:   # 경로별 IM (M36): 경로별 MVA, 비용은 경로 평균
@@ -381,7 +440,7 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
                 path_cost += mva
         else:
             unc += v
-            unc_fwd += v.mean(axis=0) if callable_deal else trade_forward_value(tr, m, times)
+            unc_fwd += v.mean(axis=0) if callable_deal else _fwd(tr)
             el_path = np.maximum(v, 0) @ _el_weights(times, disc, cp.pd, cp.lgd)
             costs[f"E/L ({name})"] = float(el_path.mean())
             path_cost += el_path
@@ -396,6 +455,8 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
     g = (v0c + v0h + min(deal.upfront_krw, 0.0)) * remaining_value_ratio(tr.legs[idx], tr, m, times)
     if alive_paths is not None:   # 콜되면 남은 라인피도 사라진다 (기대값 근사)
         g = g * alive_paths.mean(axis=0)
+    if mb is not None and (mb.on_hedge if side == "hedge" else mb.on_client):   # 수수료가 붙은 거래가 정산되면 남은 수수료를 그때 받는다
+        g = g * settle
     # 미수에 묶인 자본: K 중 min(G, K)는 r 대신 미수의 할인 이자 r_d만 번다 -> (r - r_d) x min(G, K)를 KVA에 더한다 (L-076)
     r_d = -np.diff(np.log(receivable_df(tr.legs[idx], tr, m, times))) / dt
     tied = np.minimum(np.maximum(g, 0.0)[None, :], cap_total)
@@ -428,11 +489,15 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
     if p.processing_cost_krw:
         costs["처리 비용"] = float(p.processing_cost_krw)
         path_cost += costs["처리 비용"]
+    if mb is not None and mb.side != "both" and p.break_cost_bp:
+        label = "Mutual Break (헤지 해지)" if mb.side == "client" else "Mutual Break (재헤지)"
+        costs[label] = _break_cost(deal, m, p, tb)
+        path_cost += costs[label]
     net_path = _pair_mean(day1 - path_cost, p.antithetic)
     client_v = values["고객"]
     mc_check = None
     if min(s.kappa.values()) < 0 and not callable_deal:   # 음수 평균회귀(M14 허용 범위)일 때만 시뮬레이션 수렴을 점검한다
-        checks = [mc_martingale_check(values[name], trade_forward_value(tr, m, times), p.antithetic)
+        checks = [mc_martingale_check(raw_values[name], trade_forward_value(tr, m, times), p.antithetic)
                   for name, _, tr in parties]
         mc_check = max(checks, key=lambda c: c[0] / max(c[1], 1))
     return Run(
@@ -449,6 +514,7 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
         call=({"times": cp_res.sol.calls, "prob": cp_res.call_prob, "sigma": cp_res.sol.lgm.sigma,
                "kappa": cp_res.sol.lgm.kappa} if callable_deal else None),
         kappa=dict(s.kappa), tied_capital=tied.mean(axis=0), receivable_rate=r_d, op_times=op_t, op_capital=op_k, op_rate=op_r,
+        mutual_break={"at": mb.at, "side": mb.side, "time": tb} if mb is not None else None,
     )
 
 

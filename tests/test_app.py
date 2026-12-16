@@ -190,6 +190,44 @@ def test_ux_fixes():
           any("저장하지 않은 변경이 있습니다" in c.value for c in adm.caption))
 
 
+def test_interbank_break():
+    print("은행간 BTB(딜러를 고객으로)와 Mutual Break (M38)")
+    at = new_app()
+    ss = at.session_state
+    at.selectbox(key="preset").set_value("USD/KRW 5년 CCS (기업)").run()
+    at.selectbox(key="cl_name").set_value("딜러 B").run()
+    at.selectbox(key="dl_name").set_value("딜러 B").run()
+    button(at, "계산").click().run()
+    check("고객과 헤지 딜러가 같으면 계산하지 않음", "result" not in ss
+          and any("같은 상대방" in e.value for e in at.error))
+    at.selectbox(key="cl_name").set_value("딜러 D").run()
+    check("딜러를 고객으로 고르면 은행간 거래 안내", any("은행간 거래" in c.value for c in at.caption))
+    res = calc(at)
+    check("은행간 BTB 계산: 고객 = 딜러 D (VM CSA), E/L 없음",
+          res["deal"].client.name == "딜러 D" and res["deal"].client.csa.vm and "E/L (고객)" not in res["base"].costs)
+    base_net = res["base"].net
+    at.radio(key="mb_side").set_value("둘 다").run()
+    at.number_input(key="mb_at").set_value(6.0).run()
+    button(at, "계산").click().run()
+    check("Mutual Break 시점이 만기 이후면 계산하지 않음",
+          any("Mutual Break 시점" in e.value for e in at.error))
+    at.number_input(key="mb_at").set_value(2.0).run()
+    res = calc(at)
+    r = res["base"]
+    check("Mutual Break 2년 둘 다: 거래에 조항, 결과에 정산 시점",
+          res["deal"].mutual_break is not None and res["deal"].mutual_break.side == "both"
+          and r.mutual_break is not None and 1.95 <= r.mutual_break["time"] < 2.05)
+    check("결과 안내 문장", any(c.value.startswith("Mutual Break: 2년") for c in at.caption))
+    check("정산 뒤 자본 0, 순마진이 break 없는 거래보다 크다",
+          all(float(v[r.times > 2.2].max()) == 0.0 for v in r.capital.values()) and r.net > base_net)
+    at.radio(key="mb_side").set_value("고객 거래").run()
+    res = calc(at)
+    check("고객 쪽만, 해지 비용 0: 둘 다와 같은 비용", res["base"].costs == r.costs)
+    at.selectbox(key="preset").set_value("원화 IRS 5년 (기업, 고정 지급)").run()
+    check("예시를 불러오면 Mutual Break는 없음", ss["mb_side"] == "없음")
+    check("CCP 헤지: Mutual Break는 고객 거래에만", list(at.radio(key="mb_side").options) == ["없음", "고객 거래"])
+
+
 def test_product_roundtrip():
     print("상품 CCS -> IRS -> CCS 두 다리 입력 유지 (L-012)")
     at = new_app()
@@ -269,8 +307,8 @@ def test_master():
     print("거래상대방 마스터 추가·수정·삭제")
     at = new_app()
     names = list(at.selectbox(key="cl_name").options)
-    check("마스터 기본은 가명 샘플 (기업 C 포함, 딜러 B는 고객 목록에 없음)",
-          "기업 C" in names and "딜러 B" not in names)
+    check("마스터 기본은 가명 샘플 (기업 C 포함, 딜러는 고객 목록 맨 뒤: 은행간 BTB)",
+          "기업 C" in names and set(names[-2:]) == {"딜러 B", "딜러 D"})
     check("헤지 딜러 목록은 딜러 라인 행", set(at.selectbox(key="dl_name").options) == {"딜러 B", "딜러 D"})
     at = login(at)
     at.text_input(key="adm_m_name").set_value("기업 G")
@@ -487,7 +525,7 @@ def test_bond_collateral():
     at.selectbox(key="preset").set_value("USD/KRW 5년 CCS (기업)").run()
     at.selectbox(key="cl_name").set_value("보험사 H").run()
     at.selectbox(key="dl_name").set_value("딜러 B").run()
-    check("고객 캡션 'CSA: VM (채권 담보)'", any(c.value == "CSA: VM (채권 담보)" for c in at.caption))
+    check("고객 캡션 'CSA: VM (채권 담보)'", any(c.value.startswith("CSA: VM (채권 담보)") for c in at.caption))
     res = calc(at)
     r = res["base"]
     check("계산에 채권 CSA·저장한 차감률", res["deal"].client.csa.vm_collateral == "bond"
@@ -526,6 +564,7 @@ if __name__ == "__main__":
     test_validate_params()
     test_ccf_reference()
     test_product_roundtrip()
+    test_interbank_break()
     test_leg_booking()
     test_irs_booking()
     test_ux_fixes()

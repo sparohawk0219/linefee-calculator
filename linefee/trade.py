@@ -72,6 +72,34 @@ class CallSpec:
         return replace(self, holder="counterparty" if self.holder == "bank" else "bank")
 
 
+BREAK_SIDES = ("client", "hedge", "both")
+
+
+@dataclass
+class MutualBreak:
+    """Mutual Break (DECISIONS M38): N년 시점 1회, 양쪽 누구나 그 시점 시장가(MTM)로 정산하고 끝낼 수 있다. 무조건 실행으로 본다.
+
+    side: 조항이 붙은 거래. "client" 고객 거래(N년에 고객과 정산, 남은 헤지는 해지), "hedge" 헤지 거래(N년에 남은 기간을
+    다시 헤지), "both" 둘 다(둘 다 정산, 남는 거래 없음). 정산 시점은 조항이 붙은 거래의 N년 이후 첫 지급일 (pricing.break_time).
+    """
+    at: float                    # N (년, 시작일 기준)
+    side: str = "both"
+
+    def __post_init__(self):
+        if self.side not in BREAK_SIDES:
+            raise ValueError(f"Mutual Break 거래는 {' / '.join(BREAK_SIDES)} 중 하나 (받은 값: {self.side})")
+        if not self.at > 0:
+            raise ValueError("Mutual Break 시점은 0년보다 커야 함")
+
+    @property
+    def on_client(self) -> bool:
+        return self.side in ("client", "both")
+
+    @property
+    def on_hedge(self) -> bool:
+        return self.side in ("hedge", "both")
+
+
 @dataclass
 class Trade:
     legs: list
@@ -194,6 +222,7 @@ class BankParams:
     op_risk_ilm: float = 1.0             # 내부손실승수 ILM
     op_risk_years: int = 3               # BI 평균 기간 (년)
     processing_cost_krw: float = 0.0     # 건당 처리·관리 비용 (원, 현재가치). "처리 비용" 항목으로 순마진에서 뺀다
+    break_cost_bp: float = 0.0           # Mutual Break(M38) 한쪽만 정산될 때 남는 헤지의 해지·재헤지 비용 (연 bp, 남은 기간 원화 연금계수 x 원화 명목)
     simm_version: str = "2.8+2512"
     rate_vol_scale: float = 1.0
     rate_mean_reversion: float | None = None   # 금리 평균회귀 kappa. None = 스냅샷 과거 추정치(없으면 0), 값 = 관리자 입력 (M26)
@@ -211,7 +240,7 @@ class BankParams:
         for name, v in (("CET1 목표비율", self.capital_ratio), ("세후 요구수익률", self.hurdle_after_tax),
                         ("BA-CVA 한계계수", self.ba_cva_marginal_factor), ("금리 변동성 배수", self.rate_vol_scale),
                         ("운영위험 BIC", self.op_risk_bic), ("운영위험 ILM", self.op_risk_ilm),
-                        ("건당 처리 비용", self.processing_cost_krw)):
+                        ("건당 처리 비용", self.processing_cost_krw), ("Mutual Break 해지·재헤지 비용", self.break_cost_bp)):
             if v < 0.0:
                 errs.append(f"{name}은 0 이상")
         if self.op_risk_years < 1:
@@ -238,6 +267,7 @@ class Deal:
     dealer: Counterparty
     upfront_krw: float = 0.0     # 고객·딜러가 거래일에 현금으로 내는 수수료 (원)
     solve_on: str = "client"     # 손익분기 조정 다리: "client" = 고객 수취 다리, "hedge" = 헤지 지급 다리
+    mutual_break: MutualBreak | None = None   # Mutual Break (M38). 콜러블과 함께 쓰지 않는다
 
 
 def vm_haircut(csa: CSA, p: BankParams) -> float:
@@ -282,7 +312,7 @@ def deposit_hedge(deposit: Trade, float_freq: int | None = None) -> Trade:
 
 def build_deal(client_trade: Trade, client: Counterparty, dealer: Counterparty,
                hedge: Trade | None = None, fee_location: str = "client",
-               fee: float = 0.0, upfront_krw: float = 0.0) -> Deal:
+               fee: float = 0.0, upfront_krw: float = 0.0, mutual_break: MutualBreak | None = None) -> Deal:
     """거래 조합을 만든다. client_trade는 라인피를 넣기 전 조건이다.
 
     hedge=None이면 BTB 헤지: 고객 거래와 같은 조건(넘어온 오프마켓 포함), 방향만 반대, 라인피 제외.
@@ -293,6 +323,7 @@ def build_deal(client_trade: Trade, client: Counterparty, dealer: Counterparty,
       fee_location="client": 고객 거래에 반영 (고객이 내는 다리 가산 / 선도환율 마진)
       fee_location="hedge":  BTB 헤지에서 딜러에 주는 다리 차감
       fee_location="upfront": running 없음, upfront_krw만 (BTB 전용)
+    mutual_break: N년 Mutual Break (M38). 거래 조건(금리)은 바꾸지 않는다 (정산이 시장가라 옵션 가치 없음)
     """
     no_fee = client_trade
     if fee_location == "client" and fee:
@@ -303,4 +334,4 @@ def build_deal(client_trade: Trade, client: Counterparty, dealer: Counterparty,
             hedge = hedge.favoured("pay", fee_delta(hedge, fee))
     solve_on = "hedge" if fee_location == "hedge" else "client"
     return Deal(collateralised(client_trade, client), collateralised(hedge, dealer), client, dealer, upfront_krw,
-                solve_on)
+                solve_on, mutual_break)

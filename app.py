@@ -55,8 +55,8 @@ from linefee.engine import KAPPA_FLOOR, leg_annuity_krw, leg_value_today, trade_
 from linefee.pricing import (Run, annual_pnl, breakeven, fee_unit_pv, market_gap,  # noqa: E402
                              market_hedge, par_client, run)
 from linefee import callable as cl  # noqa: E402
-from linefee.trade import (BA_CVA_RW, CCP_REG_MPOR_DAYS, CSA, BankParams, CallSpec, Counterparty, Leg, Trade,  # noqa: E402
-                           build_deal, fee_delta, untradable)
+from linefee.trade import (BA_CVA_RW, CCP_REG_MPOR_DAYS, CSA, BankParams, CallSpec, Counterparty, Leg,  # noqa: E402
+                           MutualBreak, Trade, build_deal, fee_delta, untradable)
 from ui import ccf, store  # noqa: E402
 
 OKU = 1e8
@@ -68,6 +68,8 @@ BTB, LINE, DIRECT = "BTB (같은 조건)", "딜러 라인 (Par)", "직접 입력
 HEDGE_MODES = {BTB: "btb", LINE: "line", DIRECT: "direct"}
 IRS_HEDGES = {"CCP": "ccp", "BTB (딜러)": "btb", "딜러 라인 (Par)": "line"}   # 원화 IRS·달러 OIS 헤지 상대
 CALL_HEDGES = {"BTB (딜러)": "btb", "딜러 라인 (Par)": "line"}   # 콜러블은 청산 불가 (M31)
+MB_SIDES = {"없음": None, "고객 거래": "client", "헤지 거래": "hedge", "둘 다": "both"}   # Mutual Break 조항 위치 (M38)
+MB_TEXT = {"client": "고객 거래", "hedge": "헤지 거래", "both": "고객·헤지 거래"}
 CALL_FORMS = ["스왑", "예금"]
 CALL_KINDS = ["이표", "제로"]
 
@@ -188,6 +190,7 @@ def load_preset():
         ss["preset"] = ss.get("_last_preset", PRESETS[0])
         return
     ss["_last_preset"] = name
+    ss["mb_side"] = "없음"   # 예시에는 Mutual Break가 없다
     ss["upfront_oku"] = 0.0
     ss.pop("_preset_unmatched", None)
     if name == "엔/원 30년 CCS (공공기관 A 중개)":
@@ -482,7 +485,7 @@ if "initialized" not in st.session_state:
     load_preset()
 for _k, _v in {"call_on": False, "call_form": CALL_FORMS[0], "call_kind": CALL_KINDS[0], "call_first": 1.0,
                "call_freq": 1, "irs_amt": 1000.0, "irs_dir": IRS_DIRS[0],
-               "irs_rate": 0.0, "irs_spread": 0.0, "fee_bp": 10.0, "fee_fx": 1.0}.items():
+               "irs_rate": 0.0, "irs_spread": 0.0, "fee_bp": 10.0, "fee_fx": 1.0, "mb_side": "없음", "mb_at": 5.0}.items():
     st.session_state.setdefault(_k, _v)
 
 # 화면에 그리지 않은 위젯의 session_state는 Streamlit이 지운다 (예: IRS·OIS 화면에서는 두 다리 위젯이 없다).
@@ -833,6 +836,10 @@ with st.sidebar:
         proc_cost = st.number_input("건당 처리 비용 (원)", value=float(sp.processing_cost_krw), min_value=0.0,
                                     step=100_000.0, format="%.0f", key="adm_proc_cost",
                                     help="거래 1건의 처리·관리 비용 (현재가치). 순마진에서 '처리 비용'으로 뺀다")
+        brk_cost = st.number_input("Mutual Break 해지·재헤지 비용 (연 bp)", value=round(sp.break_cost_bp, 6), min_value=0.0,
+                                   step=0.5, key="adm_break_cost",
+                                   help="Mutual Break가 고객 거래나 헤지 거래 한쪽에만 있을 때, N년에 남는 헤지를 풀거나(고객 쪽) "
+                                        "남은 기간을 다시 헤지하는(헤지 쪽) 비용. 연 bp x 원화 명목 x 남은 기간 원화 연금계수 (M38)")
         st.header("시뮬레이션")
         n_opts = [2000, 5000, 10000, 20000]
         n_paths = st.select_slider("경로 수", n_opts, value=sp.n_paths if sp.n_paths in n_opts else 10000,
@@ -858,7 +865,7 @@ with st.sidebar:
             kva_funding="krw_irs" if kva_curve.startswith("원화 IRS") else "krw_ccs", recognise_fba=fba,
             ba_cva_marginal_factor=marginal, im_funding_spread=im_spread / 1e4, op_risk_bic=op_bic / 100,
             bond_vm_haircut=bond_h / 100,
-            op_risk_ilm=op_ilm, processing_cost_krw=proc_cost, rate_vol_scale=vol_scale,
+            op_risk_ilm=op_ilm, processing_cost_krw=proc_cost, break_cost_bp=brk_cost, rate_vol_scale=vol_scale,
             rate_mean_reversion=kappa, n_paths=n_paths)
 
     if not admin:
@@ -1025,8 +1032,8 @@ if admin:
             (st.error if kind == "error" else st.success)(text)
         if save_clicked:
             errs = draft_params.problems()
-            if not any(not store.is_dealer(r) for r in draft.values()):
-                errs.append("마스터에 고객(딜러 라인이 아닌 행)이 하나 이상 있어야 함")
+            if not draft:
+                errs.append("마스터에 상대방이 하나 이상 있어야 함")
             if errs:
                 st.error("저장하지 않았습니다: " + " / ".join(errs))
             else:
@@ -1063,6 +1070,11 @@ def validate() -> list[str]:
         errs.append("고객을 고르지 않았습니다. '2. 상대방과 헤지'에서 거래의 고객을 고르세요")
     if dealer is None:
         errs.append("헤지 딜러를 고르지 않았습니다. '2. 상대방과 헤지'에서 거래의 헤지 딜러를 고르세요")
+    if client is not None and dealer is not None and client.name == dealer.name:
+        errs.append("고객과 헤지 딜러가 같은 상대방입니다. 은행간 BTB는 고객과 다른 딜러로 헤지하세요")
+    if mutual_break is not None and mutual_break.at >= mat:
+        errs.append(f"Mutual Break 시점({mutual_break.at:g}년)이 만기({mat:g}년)보다 빨라야 합니다. "
+                    "'2. 상대방과 헤지'에서 시점을 고치세요")
     for who, cp in (("고객", client), ("헤지 딜러", dealer)):
         if cp is not None and untradable(cp):
             errs.append(f"{who} 거래불가: 부도 등급(PD 100%) 상대방 ({cp.name})이라 계산하지 않습니다. 다른 {who}을(를) 고르세요")
@@ -1130,7 +1142,7 @@ def input_signature() -> str:
     """결과가 지금 입력으로 계산한 것인지 확인하는 서명."""
     snap = SNAPSHOT.stat().st_mtime if SNAPSHOT.exists() else 0.0   # 블룸버그에서 새로 받으면 바뀐다
     return repr((st.session_state["market_src"], m.as_of, snap, swaption_mtimes(), client_trade, hedge_kind, hedge_trade, client, dealer,
-                 loc_key, fee_in, upfront, params))
+                 loc_key, fee_in, upfront, params, mutual_break))
 
 
 # 왼쪽: 입력, 오른쪽: 결과 (넓은 화면에서는 결과가 스크롤을 따라온다)
@@ -1191,9 +1203,11 @@ with left:
     # ---- 2. 상대방과 헤지 ----
     with st.container(border=True):
         section(2, "상대방과 헤지")
-        cl_names = [n for n, r in master.items() if not store.is_dealer(r)]
+        # 고객: 딜러 라인 상대도 고를 수 있다 (은행간 BTB). 기업·공공 등 일반 고객을 앞에 둔다
+        cl_names = ([n for n, r in master.items() if not store.is_dealer(r)]
+                    + [n for n, r in master.items() if store.is_dealer(r)])
         if not cl_names:
-            st.error("거래상대방 마스터에 고객이 없습니다. 관리자에게 마스터 등록을 요청하세요.")
+            st.error("거래상대방 마스터가 비어 있습니다. 관리자에게 마스터 등록을 요청하세요.")
             st.stop()
         if ss.get("cl_name") not in cl_names:
             ss["cl_name"] = None
@@ -1215,7 +1229,9 @@ with left:
             hedge_kind = HEDGE_MODES[h_mode]
         a, b = st.columns(2)
         with a:
-            client = cp_pick("cl_name", "고객", cl_names, master)
+            client = cp_pick("cl_name", "고객", cl_names, master, vm_note=True)
+            if client is not None and store.is_dealer(master[ss["cl_name"]]):
+                st.caption("은행간 거래: 딜러 라인 상대를 고객으로 계산한다 (마스터의 CSA·VM·IM 조건 그대로)")
         with b:
             if hedge_kind == "ccp":
                 st.markdown(f"<div class='fixed-field'><div class='lbl'>헤지 상대</div><div class='val'>{CCP_NAME}</div></div>",
@@ -1247,6 +1263,29 @@ with left:
             h_r = leg_inputs("hr_", "헤지 수취 다리", "딜러가 지급", "receive", product)
             h_p = leg_inputs("hp_", "헤지 지급 다리", "딜러가 수취", "pay", product)
             hedge_trade = Trade([h_r, h_p], mat, product)
+        # Mutual Break (M38): N년 1회, 무조건 실행. 콜러블에는 붙이지 않는다. CCP 청산 거래에는 조항이 없다
+        mutual_break = None
+        if client_trade.call is not None:
+            ss["mb_side"] = "없음"
+            st.caption("콜러블에는 Mutual Break를 붙이지 않는다")
+        else:
+            _mb_opts = ["없음", "고객 거래"] if hedge_kind == "ccp" else list(MB_SIDES)
+            if ss.get("mb_side") not in _mb_opts:
+                ss["mb_side"] = "없음"
+            c1, c2 = st.columns([2.2, 1])
+            mb_label = c1.radio("Mutual Break", _mb_opts, key="mb_side", horizontal=True,
+                                help="N년 시점에 양쪽 누구나 시장가(MTM)로 정산하고 끝낼 수 있는 조항. 무조건 실행으로 보고 "
+                                     "그 뒤 익스포저·조달·자본을 0으로 계산한다. 자본은 break를 인정하지 않아 정산 전까지 원래 만기로 "
+                                     "계산한다. 정산가에 남은 라인피 가치가 들어 있어 첫날 이익은 바뀌지 않는다 (M38)")
+            if MB_SIDES[mb_label]:
+                mb_at = c2.number_input("시점 N (년)", key="mb_at", min_value=0.25, step=1.0,
+                                        help="정산일은 N년 이후 첫 지급일 (FX 선도는 N년)")
+                mutual_break = MutualBreak(float(mb_at), MB_SIDES[mb_label])
+                st.caption({"client": "N년에 고객과 정산하고 남은 헤지는 해지한다",
+                            "hedge": "N년에 헤지만 정산하고 남은 기간은 같은 조건으로 다시 헤지한다고 본다",
+                            "both": "N년에 고객·헤지 모두 정산한다 (남는 거래 없음)"}[mutual_break.side]
+                           + (f" (해지·재헤지 비용 연 {params.break_cost_bp:g}bp, 관리자 파라미터)"
+                              if mutual_break.side != "both" else "") + ".")
 
     # ---- 3. 라인피 ----
     with st.container(border=True):
@@ -1315,19 +1354,20 @@ with left:
             if hedge_used is None and client_trade.form == "deposit":   # 예금 BTB: 같은 쿠폰의 콜러블 스왑 (딜러 콜 보유)
                 hedge_used = cl.deposit_hedge(client_trade)
             deal = build_deal(client_trade, client, dealer, hedge=hedge_used, fee_location=loc_key,
-                              fee=fee_in, upfront_krw=upfront * OKU)
+                              fee=fee_in, upfront_krw=upfront * OKU, mutual_break=mutual_break)
             with st.spinner("시뮬레이션 중"):
                 base = run(deal, m, params)
                 be = breakeven(deal, m, params, base=base)
                 # BTB에서 upfront만으로 받을 때의 손익분기: running 라인피 없는 같은 구조의 비용
                 zero = None
                 if hedge_kind == "btb" and loc_key != "upfront":
-                    zero = run(build_deal(client_trade, client, dealer, fee_location="upfront"), m, params)
+                    zero = run(build_deal(client_trade, client, dealer, fee_location="upfront", mutual_break=mutual_break),
+                               m, params)
                 # upfront 방식에서 running으로 대신 받는다면: upfront 0, 고객 다리 라인피 0에서 손익분기
                 be_running = None
                 if loc_key == "upfront":
                     be_running = breakeven(build_deal(client_trade, client, dealer, hedge=hedge_used,
-                                                      fee_location="client", fee=0.0), m, params)
+                                                      fee_location="client", fee=0.0, mutual_break=mutual_break), m, params)
             # 여신환산율 참고 표시 (L-088): 로컬 표가 있을 때만
             _tbl = ccf.load_table()
             ccf_use = (ccf.usage(_tbl, client_trade.product, client_trade.maturity,
@@ -1336,7 +1376,8 @@ with left:
             store.log_calculation(store.calc_record(
                 deal, base, be, params, dict(market_src=st.session_state["market_src"], as_of=m.as_of,
                                              hedge_kind=hedge_kind, fee_location=loc_key,
-                                             fee=fee_delta(client_trade, fee_in), upfront_krw=upfront * OKU)))
+                                             fee=fee_delta(client_trade, fee_in), upfront_krw=upfront * OKU,
+                                             mutual_break=dataclasses.asdict(mutual_break) if mutual_break else None)))
             st.session_state["result"] = dict(deal=deal, base=base, be=be, zero=zero, be_running=be_running,
                                               hedge_kind=hedge_kind, loc=loc_key, fee=fee_delta(client_trade, fee_in),
                                               upfront=upfront * OKU, unit_pv=fee_unit_pv(deal, m, params), is_fx=is_fx,
@@ -1505,6 +1546,11 @@ def render_result(res: dict):
                        f"{'5번째 콜일 ' + format(pr[4], '.0%') + ', ' if len(pr) > 4 else ''}마지막 콜일 {pr[-1]:.0%}. "
                        f"보정 sigma {r.call['sigma'].min() * 1e4:.0f}~{r.call['sigma'].max() * 1e4:.0f}bp, "
                        f"kappa {r.call['kappa']:+.3f}. 콜되면 남은 라인피도 받지 못한다 (라인피 bp는 콜 반영 연금 기준)")
+        if r.mutual_break is not None:
+            mb = r.mutual_break
+            st.caption(f"Mutual Break: {mb['at']:g}년, {MB_TEXT[mb['side']]} (정산 시점 {mb['time']:.2f}년). 무조건 실행으로 보고 "
+                       "정산 뒤 익스포저·조달·자본을 0으로 계산했다. 자본은 정산 전까지 원래 만기 기준 (break 불인정). "
+                       "정산가에 남은 라인피 가치가 들어 있어 첫날 이익은 그대로다")
 
     # ---- 손익 단계 (첫날 이익에서 비용을 차례로 뺀다) ----
     wf = [("첫날 이익", r.day1, "합계"), ("(-) E/L", -r.el, "차감"),
@@ -1512,6 +1558,8 @@ def render_result(res: dict):
     wf += [(f"(-) {n}", -v, "차감") for n, v in r.costs.items() if n.startswith(("FVA", "MVA"))]
     wf += [("= 조달비용 반영 손익", r.funded_net, "합계")]
     wf += [(f"(-) {n}", -v, "차감") for n, v in r.costs.items() if n.startswith("KVA")]
+    wf += [(f"(-) {n}", -v, "차감") for n, v in r.costs.items()   # 처리 비용, Mutual Break 해지·재헤지 비용
+           if not n.startswith(("E/L", "FVA", "MVA", "KVA"))]
     wf += [("= 자본비용 반영 손익", r.net, "합계")]
     st.markdown("<div class='blk'>손익 단계 <span>현재가치, 억원</span></div>", unsafe_allow_html=True)
     st.altair_chart(waterfall_chart(wf, UL, conv), width="stretch")
@@ -1613,6 +1661,8 @@ def render_result(res: dict):
             f"FTP USD {rp.ftp_spread * 1e4:.0f}bp / KRW {rp.ftp_spread_krw * 1e4:.0f}bp, IM 조달 스프레드 {rp.im_funding_spread * 1e4:.0f}bp, "
             f"FBA {'인정' if rp.recognise_fba else '불인정'}, 운영위험 BIC {rp.op_risk_bic:.0%} x ILM {rp.op_risk_ilm:g} / {rp.op_risk_years}년, "
             f"건당 처리 비용 {rp.processing_cost_krw:,.0f}원"
+            + (f", Mutual Break 해지·재헤지 비용 연 {rp.break_cost_bp:g}bp"
+               if deal.mutual_break is not None and deal.mutual_break.side != "both" else "")
             + (f", 채권 VM 담보차감률 {rp.bond_vm_haircut:.1%} (조달은 무담보와 같음)"
                if "bond" in (deal.client.csa.vm_collateral, deal.dealer.csa.vm_collateral) else ""))
         st.caption(f"몬테카를로 표준오차: 자본비용 반영 손익 ±{r.net_se / OKU:,.2f}억 (±{abs(conv(r.net_se)):.2f} {UL}), "
