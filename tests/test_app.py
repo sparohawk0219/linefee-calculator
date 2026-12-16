@@ -168,6 +168,14 @@ def test_ux_fixes():
     at.radio(key="cp_kind").set_value("fixed").run()
     check("달러 다리를 SOFR 변동에서 고정으로 바꾸면 고정금리를 시장 금리로 채움 (0%로 남지 않음)",
           ss["cp_kind"] == "fixed" and ss["cp_rate"] > 1.0)
+    for k in ("float", "fixed", "float", "fixed"):   # 숨은 고정금리 칸이 지워진 뒤 다시 고정으로 (KeyError cp_rate)
+        at.radio(key="cp_kind").set_value(k).run()
+    check("금리 형태를 여러 번 바꿔도 예외 없이 고정금리를 시장 금리로 채움",
+          not at.exception and ss["cp_kind"] == "fixed" and ss["cp_rate"] > 1.0)
+    at.radio(key="cp_kind").set_value("float").run()
+    button(at, "방향 바꾸기").click().run()
+    button(at, "시장가로 채우기").click().run()
+    check("숨은 칸이 있는 다리를 맞바꾼 뒤 시장가로 채우기도 예외 없음", not at.exception)
     at.radio(key="product").set_value("KRWIRS").run()
     check("상품을 바꾸면 예시 칸은 '직접 입력 중'(빈 값)", ss["preset"] is None and not at.exception)
     at.number_input(key="mat").set_value(31.0).run()

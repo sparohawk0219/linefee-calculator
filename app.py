@@ -279,7 +279,8 @@ def _leg_from_state(prefix: str, direction: str, product: str) -> Leg:
     if product == "FXFWD":
         return Leg(ccy, amt, direction, rate=0.0, final_exchange=True)
     kind = ss.get(prefix + "kind", "fixed")
-    rate = ss[prefix + "rate"] / 100 if kind == "fixed" else ss[prefix + "spread"] / 1e4
+    # 화면에 없던 칸(변동일 때 고정금리 칸 등)은 Streamlit이 값을 지운다: 0으로 읽고 시장가로 채우기가 덮어쓴다
+    rate = (ss.get(prefix + "rate") or 0.0) / 100 if kind == "fixed" else (ss.get(prefix + "spread") or 0.0) / 1e4
     return Leg(ccy, amt, direction, kind, rate, ss[prefix + "freq"], ss[prefix + "dc"], ss[prefix + "fx_end"])
 
 
@@ -382,7 +383,12 @@ def swap_legs(a: str = "cr_", b: str = "cp_"):
     """두 다리의 조건을 맞바꾼다 (은행 수취 ↔ 지급). 고객 방향을 반대로 잘못 넣었을 때."""
     ss = st.session_state
     for f in LEG_FIELDS:
-        ss[a + f], ss[b + f] = ss.get(b + f), ss.get(a + f)
+        va, vb = ss.get(a + f), ss.get(b + f)
+        for k, v in ((a + f, vb), (b + f, va)):   # 한쪽에 없는 칸(숨은 칸)은 None을 넣지 않고 지운다
+            if v is None:
+                ss.pop(k, None)
+            else:
+                ss[k] = v
 
 
 def _own_par_rate(trade: Trade, idx: int, m) -> float:
