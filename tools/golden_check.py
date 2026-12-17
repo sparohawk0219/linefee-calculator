@@ -17,7 +17,7 @@ LINEFEE_SNAPSHOT_DIR로 읽는다. 화면에서 블룸버그로 새로 받아도
 worktree에서 실행해도 메인 체크아웃의 local/을 쓴다. 회귀 기준 스냅샷이 worktree에 없으면 메인에서 복사한다.
 
 층:
-  engine  linefee를 직접 호출. 거래 8건 x 지표(첫날 이익, 비용 항목, 순마진, 손익분기)
+  engine  linefee를 직접 호출. 거래 24건(Mutual Break·은행간 8건 포함) x 지표(첫날 이익, 비용 항목, 순마진, 손익분기)
   ui      app.py를 AppTest로 실행해 예시 거래 5건의 '계산' 결과를 읽는다 (--ui)
 """
 import argparse
@@ -85,9 +85,10 @@ def snapshot_hashes(live: bool) -> dict:
 # engine 층
 # ---------------------------------------------------------------------------
 def golden_deals():
-    """(이름, 시장 종류, Deal 만드는 함수) 목록. app.py 예시 거래와 같은 조건 + 방향·수수료 위치 변형."""
+    """(이름, 시장 종류, Deal 만드는 함수[, 은행 파라미터 바꿀 값]) 목록.
+    app.py 예시 거래와 같은 조건 + 방향·수수료 위치 변형."""
     from linefee.pricing import market_hedge, par_client
-    from linefee.trade import BA_CVA_RW, CSA, Counterparty, Leg, Trade, build_deal
+    from linefee.trade import BA_CVA_RW, CSA, Counterparty, Leg, MutualBreak, Trade, build_deal
 
     def cva(sector, ig=True):
         return BA_CVA_RW[sector][0 if ig else 1]
@@ -165,6 +166,11 @@ def golden_deals():
         par = next(l for l in market_hedge(mk(0.03), m).legs if l.kind in ("fixed", "zero")).rate
         return mk(round(par, 6))
 
+    # Mutual Break (M38, 2026-12-17)·은행간 BTB (M39): N년 1회 시가 정산. 한쪽 조항의 해지·재헤지 비용은 2bp로 경로를 고정
+    def line_mb(tr, m, cl, dl, fee, at, side):
+        return build_deal(tr, cl, dl, hedge=market_hedge(tr, m), fee_location="client", fee=fee,
+                          mutual_break=MutualBreak(at, side))
+
     return [
         ("CCS_JPYKRW_30Y_BTB_CLIENT10", "legacy",
          lambda m: build_deal(jpykrw(m), client_a, dealer_b, fee_location="client", fee=10.0)),
@@ -195,6 +201,22 @@ def golden_deals():
         ("CALL_KRW_5Y_NC1_DEPOSIT_BTB", "latest",
          lambda m: build_deal(callable_trade(m, "KRW", 1e11, 5.0, 1.0, "fixed", "deposit"), corp_cl, dealer_krw,
                               fee=5.0)),
+        ("MB_CCS_USDKRW_5Y_LINE_3Y_BOTH", "latest",
+         lambda m: line_mb(usdkrw_ccs(m), m, corp_cl, dealer_im, 10.0, 3.0, "both")),
+        ("MB_CCS_USDKRW_5Y_LINE_3Y_CLIENT_COST2", "latest",
+         lambda m: line_mb(usdkrw_ccs(m), m, corp_cl, dealer_im, 10.0, 3.0, "client"), {"break_cost_bp": 2.0}),
+        ("MB_CCS_USDKRW_5Y_LINE_3Y_HEDGE_COST2", "latest",
+         lambda m: line_mb(usdkrw_ccs(m), m, corp_cl, dealer_im, 10.0, 3.0, "hedge"), {"break_cost_bp": 2.0}),
+        ("MB_CCS_JPYKRW_30Y_BTB_10Y_BOTH", "legacy",
+         lambda m: build_deal(jpykrw(m), client_a, dealer_b, fee_location="client", fee=10.0,
+                              mutual_break=MutualBreak(10.0, "both"))),
+        ("MB_FXFWD_USDKRW_1Y_LINE_6M_BOTH", "latest",
+         lambda m: line_mb(fxfwd(m), m, corp_cl, dealer_vm, 1.0, 0.5, "both")),
+        ("MB_IRS_KRW_5Y_CCP_2Y_CLIENT", "latest",
+         lambda m: line_mb(irs(m, "KRW", 1e11, 5.0, 4, "ACT/365"), m, corp_cl, ccp("KRW"), 5.0, 2.0, "client")),
+        ("INTERBANK_CCS_USDKRW_5Y_LINE", "latest", lambda m: line(usdkrw_ccs(m), m, dealer_b, dealer_im, 10.0)),
+        ("INTERBANK_CCS_USDKRW_5Y_LINE_3Y_BOTH", "latest",
+         lambda m: line_mb(usdkrw_ccs(m), m, dealer_b, dealer_im, 10.0, 3.0, "both")),
     ]
 
 
@@ -214,11 +236,14 @@ def engine_layer(only=None) -> dict:
     from linefee.pricing import breakeven, run
     from linefee.trade import BankParams
 
-    p = BankParams(n_paths=N_PATHS, seed=SEED)
+    from dataclasses import replace
+
+    p0 = BankParams(n_paths=N_PATHS, seed=SEED)
     res = {}
-    for name, src, make in golden_deals():
+    for name, src, make, *over in golden_deals():
         if only and name not in only:
             continue
+        p = replace(p0, **over[0]) if over else p0
         # 시장 객체는 QuantLib 평가일(전역)을 바꾼다. 거래마다 다시 읽어 실행 순서의 영향을 없앤다
         m = load_legacy() if src == "legacy" else load()
         deal = make(m)
