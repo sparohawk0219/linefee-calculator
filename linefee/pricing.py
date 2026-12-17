@@ -2,6 +2,8 @@
 
 비용 (모두 원화 현재가치, 시간 적분은 시뮬레이션 격자의 사다리꼴 규칙)
     E/L  = LGD x int EE(t) x D(t) x dS(t),  S(t) = (1 - PD)^t,  EE = E[max(V,0)] (무담보)
+           VM 상대 (M40): EE = E[max(dV - NICA, 0)], dV = 마진 기간(vm_mpor_days, 기본 10영업일) 동안 가치 변화 ~ N(0, s^2)
+           (engine.mpor_sd: 시점 상태의 금리·환율 민감도 x 시뮬레이션 변동성·상관), NICA = 받은 IM x (1 - IM 차감률)
     FVA  = s x int E[B(t)] x D(t) dt            (조달이익 인정 시: 해석적, 오늘 커브의 선도가치)
          = s x int (E[max(B,0)] - 0) x D dt     (불인정 시: 시뮬레이션)
            B(t) = 조달 필요액 = sum_{무담보·채권 VM 상대방} V_cp(t) - G(t)
@@ -10,7 +12,7 @@
            s = 헤지 담보 통화의 조달 스프레드 (FTP - CSA 담보 이자)
            현금 VM 상대방은 담보 = 시가라 B에 들어가지 않는다. 채권 VM 상대방(M37)은 조달에서 무담보와 같다
              (받은 채권은 소유권 이전이 없어 레포 조달에 못 쓰고, 낸 채권은 비용 0, 헤지 딜러 현금 VM은 그대로).
-             신용(SA-CCR·CVA, E/L 없음)은 담보로 인정한다. 거래일 기준으로
+             신용(SA-CCR·CVA, E/L은 현금 VM과 같은 MPOR 손실)은 담보로 인정한다. 거래일 기준으로
              BTB 헤지(오프마켓):   B(0) = 딜러에 낸 VM
              시장가 헤지:          B(0) = 0
            받은 upfront 현금은 자본(첫날 이익)이며 조달을 대체하는 효과는 KVA에서만 반영한다.
@@ -35,7 +37,8 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
-from .engine import (accreted_factor, leg_annuity_krw, leg_value_today, receivable_df, remaining_value_ratio, simulate,
+from .engine import (accreted_factor, gap_exposure, leg_annuity_krw, leg_value_today, mpor_sd, receivable_df,
+                     remaining_value_ratio, simulate,
                      trade_forward_value, trade_value_paths, trade_value_today)
 from .market import MarketData
 from simm import PARAMS as SIMM_PARAMS
@@ -430,6 +433,18 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
                 unc_fwd += v.mean(axis=0) if callable_deal else _fwd(tr)
             else:                                # 현금 VM: 담보 = 시가라 조달 필요액에 들어가지 않는다
                 vm_net += -v
+            if cp.pd > 0 and p.vm_mpor_days > 0:
+                # VM 상대의 MPOR 손실 (M40): 부도 뒤 정산까지 vm_mpor_days영업일 동안 오른 가치(받은 IM 초과분)를 잃는다
+                sdv = mpor_sd(tr, m, s, p.vm_mpor_days / 250)
+                sdv = sdv * ((end - times) > 1e-9)[None, :]      # 마지막 지급 시점: 남은 거래 없음 (SA-CCR add-on과 같다)
+                if alive_paths is not None:   # 콜러블: 기초 스왑 민감도 x 살아 있는 경로 (옵션 delta 미반영, 근사)
+                    sdv = sdv * alive_paths
+                if am is not None:
+                    sdv = sdv * am[None, :]
+                nica = im_recv * (1 - cp.csa.im_haircut) if cp.csa.im and not cp.csa.ccp else 0.0
+                el_path = gap_exposure(sdv, nica) @ _el_weights(times, disc, cp.pd, cp.lgd)
+                costs[f"E/L ({name})"] = float(el_path.mean())
+                path_cost += el_path
             if im_post.ndim == 2:   # 경로별 IM (M36): 경로별 MVA, 비용은 경로 평균
                 mva_path = im_post * p.im_funding_spread * disc[None, :] @ trap
                 costs[f"MVA ({name} IM)"] = float(mva_path.mean())

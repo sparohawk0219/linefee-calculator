@@ -31,7 +31,7 @@ LGD = 0.60   # 마스터에 없는 항목: 고정
 PARAM_FIELDS = ["capital_ratio", "hurdle_after_tax", "tax_rate", "ftp_spread", "ftp_spread_krw", "kva_funding_spread",
                 "kva_funding", "recognise_fba", "ba_cva_marginal_factor", "im_funding_spread", "op_risk_bic",
                 "op_risk_ilm", "processing_cost_krw", "rate_vol_scale",
-                "rate_mean_reversion", "n_paths", "bond_vm_haircut", "break_cost_bp"]
+                "rate_mean_reversion", "n_paths", "bond_vm_haircut", "break_cost_bp", "vm_mpor_days"]
 
 
 def data_dir() -> Path:

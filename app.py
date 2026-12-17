@@ -846,6 +846,10 @@ with st.sidebar:
                                    step=0.5, key="adm_break_cost",
                                    help="Mutual Break가 고객 거래나 헤지 거래 한쪽에만 있을 때, N년에 남는 헤지를 풀거나(고객 쪽) "
                                         "남은 기간을 다시 헤지하는(헤지 쪽) 비용. 연 bp x 원화 명목 x 남은 기간 원화 연금계수 (M38)")
+        vm_mpor = st.number_input("VM 상대 E/L 마진 기간 (영업일)", value=int(sp.vm_mpor_days), min_value=0, max_value=250,
+                                  step=1, key="adm_vm_mpor",
+                                  help="VM 담보를 주고받는 상대가 부도 나면 정산까지 이 기간 동안 오른 가치(받은 IM을 넘는 부분)를 "
+                                       "잃는다고 보고 E/L에 넣는다 (M40). 0이면 VM 상대 E/L 없음. SA-CCR MPOR과 같은 10영업일이 기본")
         st.header("시뮬레이션")
         n_opts = [2000, 5000, 10000, 20000]
         n_paths = st.select_slider("경로 수", n_opts, value=sp.n_paths if sp.n_paths in n_opts else 10000,
@@ -871,7 +875,8 @@ with st.sidebar:
             kva_funding="krw_irs" if kva_curve.startswith("원화 IRS") else "krw_ccs", recognise_fba=fba,
             ba_cva_marginal_factor=marginal, im_funding_spread=im_spread / 1e4, op_risk_bic=op_bic / 100,
             bond_vm_haircut=bond_h / 100,
-            op_risk_ilm=op_ilm, processing_cost_krw=proc_cost, break_cost_bp=brk_cost, rate_vol_scale=vol_scale,
+            op_risk_ilm=op_ilm, processing_cost_krw=proc_cost, break_cost_bp=brk_cost, vm_mpor_days=int(vm_mpor),
+            rate_vol_scale=vol_scale,
             rate_mean_reversion=kappa, n_paths=n_paths)
 
     if not admin:
@@ -1693,7 +1698,7 @@ def render_result(res: dict):
             f"금리 변동성 배수 x{rp.rate_vol_scale:g}, 경로 수 {rp.n_paths:,}, BA-CVA 한계계수 {rp.ba_cva_marginal_factor:g}, "
             f"FTP USD {rp.ftp_spread * 1e4:.0f}bp / KRW {rp.ftp_spread_krw * 1e4:.0f}bp, IM 조달 스프레드 {rp.im_funding_spread * 1e4:.0f}bp, "
             f"FBA {'인정' if rp.recognise_fba else '불인정'}, 운영위험 BIC {rp.op_risk_bic:.0%} x ILM {rp.op_risk_ilm:g} / {rp.op_risk_years}년, "
-            f"건당 처리 비용 {rp.processing_cost_krw:,.0f}원"
+            f"건당 처리 비용 {rp.processing_cost_krw:,.0f}원, VM 상대 E/L 마진 기간 {rp.vm_mpor_days}영업일"
             + (f", Mutual Break 해지·재헤지 비용 연 {rp.break_cost_bp:g}bp"
                if deal.mutual_break is not None and deal.mutual_break.side != "both" else "")
             + (f", 채권 VM 담보차감률 {rp.bond_vm_haircut:.1%} (조달은 무담보와 같음)"

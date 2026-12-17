@@ -17,7 +17,7 @@ LINEFEE_SNAPSHOT_DIR로 읽는다. 화면에서 블룸버그로 새로 받아도
 worktree에서 실행해도 메인 체크아웃의 local/을 쓴다. 회귀 기준 스냅샷이 worktree에 없으면 메인에서 복사한다.
 
 층:
-  engine  linefee를 직접 호출. 거래 24건(Mutual Break·은행간 8건 포함) x 지표(첫날 이익, 비용 항목, 순마진, 손익분기)
+  engine  linefee를 직접 호출. 거래 30건(Mutual Break·은행간 8건, VM 상대 MPOR 6건 포함) x 지표(첫날 이익, 비용 항목, 순마진, 손익분기)
   ui      app.py를 AppTest로 실행해 예시 거래 5건의 '계산' 결과를 읽는다 (--ui)
 """
 import argparse
@@ -171,6 +171,11 @@ def golden_deals():
         return build_deal(tr, cl, dl, hedge=market_hedge(tr, m), fee_location="client", fee=fee,
                           mutual_break=MutualBreak(at, side))
 
+    # VM 상대 MPOR 손실 E/L (M40, 2026-12-17): PD가 있는 VM 상대 (위의 딜러·CCP는 PD 0이라 영향 없음)
+    corp_vm = Counterparty("기업 고객(VM)", 1.00, cva(corp), 0.002, 0.6, CSA(vm=True))
+    corp_vmim = Counterparty("기업 고객(VM+IM)", 1.00, cva(corp), 0.002, 0.6, CSA(vm=True, im=True))
+    dealer_pd = Counterparty("헤지 딜러(PD)", 0.50, cva(fin), 0.0005, 0.6, CSA(vm=True, im=True))
+
     return [
         ("CCS_JPYKRW_30Y_BTB_CLIENT10", "legacy",
          lambda m: build_deal(jpykrw(m), client_a, dealer_b, fee_location="client", fee=10.0)),
@@ -217,6 +222,14 @@ def golden_deals():
         ("INTERBANK_CCS_USDKRW_5Y_LINE", "latest", lambda m: line(usdkrw_ccs(m), m, dealer_b, dealer_im, 10.0)),
         ("INTERBANK_CCS_USDKRW_5Y_LINE_3Y_BOTH", "latest",
          lambda m: line_mb(usdkrw_ccs(m), m, dealer_b, dealer_im, 10.0, 3.0, "both")),
+        ("MPOR_CCS_USDKRW_5Y_LINE_VMCLIENT", "latest", lambda m: line(usdkrw_ccs(m), m, corp_vm, dealer_im, 10.0)),
+        ("MPOR_CCS_USDKRW_5Y_LINE_VMIMCLIENT", "latest", lambda m: line(usdkrw_ccs(m), m, corp_vmim, dealer_im, 10.0)),
+        ("MPOR_CCS_USDKRW_5Y_LINE_DEALER_PD", "latest", lambda m: line(usdkrw_ccs(m), m, corp_cl, dealer_pd, 10.0)),
+        ("MPOR_FXFWD_USDKRW_1Y_LINE_VMCLIENT", "latest", lambda m: line(fxfwd(m), m, corp_vm, dealer_vm, 1.0)),
+        ("MPOR_CALL_USD_10Y_NC1_SWAP_BTB_VMCLIENT", "latest",
+         lambda m: build_deal(callable_trade(m, "USD", 1e8, 10.0, 1.0, "fixed", "swap"), corp_vm, dealer_im, fee=10.0)),
+        ("MPOR_MB_CCS_USDKRW_5Y_LINE_3Y_BOTH_VMCLIENT", "latest",
+         lambda m: line_mb(usdkrw_ccs(m), m, corp_vm, dealer_im, 10.0, 3.0, "both")),
     ]
 
 

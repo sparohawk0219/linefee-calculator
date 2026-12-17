@@ -107,7 +107,9 @@ def engine_checks(m):
     c.ok("손익분기가 수렴한다 (break 없는 거래보다 작은 폭)", be.converged and be.extra < breakeven(deal(m), m, p, base=base).extra,
          f"{be.extra * 1e4:.4f}bp")
     rb = run(deal(m, MutualBreak(5.0, "both"), client=BANK), m, p)
-    c.ok("VM·IM 은행 고객: E/L 없음, 정산 뒤 자본 0", "E/L (고객)" not in rb.costs
+    rb0 = run(deal(m, None, client=BANK), m, p)
+    c.ok("VM·IM 은행 고객: E/L은 MPOR 손실만(M40, break 없는 같은 고객보다 작다), 정산 뒤 자본 0",
+         0 < rb.costs.get("E/L (고객)", 0.0) < rb0.costs.get("E/L (고객)", 0.0)
          and all(np.all(rb.capital[k][a == 0.0] == 0.0) for k in rb.capital))
 
     print("M7 다른 상품")

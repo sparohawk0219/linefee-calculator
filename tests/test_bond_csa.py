@@ -107,7 +107,8 @@ def engine_checks(m):
         c.ok(f"FBA {'인정' if fba else '불인정'}: h = 0 신용·CVA 자본 경로, KVA 항목, 미수에 묶인 자본 = 현금 VM (비트 동일)",
              same and all(rb.costs[k] == rc_.costs[k] for k in rc_.costs if k.startswith("KVA"))
              and np.array_equal(rb.tied_capital, rc_.tied_capital))
-        c.ok(f"FBA {'인정' if fba else '불인정'}: 채권 고객은 E/L 없음 (현금 VM처럼)", "E/L (고객)" not in rb.costs)
+        c.ok(f"FBA {'인정' if fba else '불인정'}: 채권 고객 E/L = 현금 VM 고객 E/L (MPOR 손실만, M40)",
+             abs(rb.costs.get("E/L (고객)", 0.0) - rc_.costs.get("E/L (고객)", 0.0)) < 1e-6)
     r4 = run(d_bond, m, replace(p, bond_vm_haircut=H))
     addon0 = FX_SF * 1e8 * m.spot["USD"] * 1.5 * np.sqrt(10 / 250)
     want = 1.4 * (H * abs(r4.v0_client) + addon0) * 0.30 * p.capital_ratio

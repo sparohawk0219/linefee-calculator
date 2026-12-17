@@ -14,7 +14,8 @@
 할인 커브와 추정 커브는 같은 요인으로 움직인다(베이시스 고정).
 현금흐름: 실제 지급일·일수 계산(curves.schedule). 시점 t의 가치는 t 당일 지급분을 포함한다(지급 직전 가치).
 """
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -247,6 +248,72 @@ def leg_value_today(leg: Leg, trade: Trade, m: MarketData) -> float:
 
 def trade_value_today(trade: Trade, m: MarketData) -> float:
     return sum(leg_value_today(l, trade, m) for l in trade.legs)
+
+
+RATE_BUMP = 1e-4   # 금리 요인 x 민감도의 중심차분 폭 (가치는 x에 대해 지수-아핀이라 오차 O(bump^2))
+
+
+def mpor_sd(trade: Trade, m: MarketData, s: Scenario, hold: float) -> np.ndarray:
+    """(경로 x 시점) 보유기간 hold(년, MPOR) 동안 거래 가치 변화의 표준편차 (원화, 정규 근사, M40).
+
+    시점 t의 가치는 그 시점 상태(금리 요인 x_c, 환율 X_c)의 함수다. hold가 짧으면 dV ~ sum_k g_k dZ_k:
+      g_r = dV/dx_c (중심차분),  g_fx = dV/dln X_c = 통화 c 다리들의 원화 가치
+      Cov(dZ_a, dZ_b) = rho_ab sd_a sd_b,  sd_r = OU 한 구간 표준편차(sigma_c, kappa_c, hold),
+      sd_fx = sqrt(V_c(t + hold) - V_c(t)) (총분산 증분, 시뮬레이션과 같은 V)
+    격자 사이 가치 차분을 쓰지 않으므로 지급일의 현금흐름 낙폭이 섞이지 않는다.
+    보유기간 중 지급되는 현금흐름(상대가 부도라 받지 못함)은 넣지 않는다 (근사).
+    """
+    labels = s.labels
+    n = len(s.times)
+    legs_by = {}
+    for l in trade.legs:
+        legs_by.setdefault(l.ccy, []).append(l)
+    g = {}
+    for c in [lab[2:] for lab in labels if lab.startswith("r_")]:
+        if c not in legs_by:
+            continue
+        up = replace(s, x={**s.x, c: s.x[c] + RATE_BUMP})
+        dn = replace(s, x={**s.x, c: s.x[c] - RATE_BUMP})
+        g[f"r_{c}"] = sum(leg_value_paths(l, trade, m, up) - leg_value_paths(l, trade, m, dn)
+                          for l in legs_by[c]) / (2 * RATE_BUMP)
+    sd = {}
+    for lab in labels:
+        kind, c = lab.split("_")
+        if kind == "r":
+            sd[lab] = np.full(n, _step_sd(s.sigma[c], s.kappa[c], hold))
+        else:
+            if c not in legs_by:
+                continue
+            g[lab] = sum(leg_value_paths(l, trade, m, s) for l in legs_by[c])
+            tv = fx_total_variance(m, c, s.times)
+            tv_h = np.maximum(np.array([m.term_vol(c, t + hold) ** 2 * (t + hold) for t in s.times]), tv)
+            sd[lab] = np.sqrt(tv_h - tv)
+    keys = [k for k in labels if k in g]
+    var = np.zeros_like(next(iter(g.values()))) if keys else np.zeros((s.x["KRW"].shape[0], n))
+    for a in keys:
+        for b in keys:
+            rho = s.corr[labels.index(a), labels.index(b)]
+            var += rho * (sd[a] * sd[b])[None, :] * g[a] * g[b]
+    return np.sqrt(np.maximum(var, 0.0))
+
+
+_PHI0 = 1.0 / math.sqrt(2 * math.pi)
+_erfc = np.frompyfunc(math.erfc, 1, 1)
+
+
+def gap_exposure(sd: np.ndarray, im=0.0) -> np.ndarray:
+    """E[max(dV - IM, 0)], dV ~ N(0, sd^2). IM = 0이면 sd / sqrt(2 pi) (= 0.4 sd).
+    IM > 0: sd phi(k) - IM (1 - Phi(k)), k = IM / sd (M40)."""
+    sd = np.asarray(sd, dtype=float)
+    im = np.broadcast_to(np.asarray(im, dtype=float), sd.shape)
+    out = sd * _PHI0
+    pos = (im > 0) & (sd > 0)
+    if pos.any():
+        k = im[pos] / sd[pos]
+        tail = 0.5 * _erfc(k / math.sqrt(2)).astype(float)     # 1 - Phi(k)
+        out = out.copy()
+        out[pos] = sd[pos] * _PHI0 * np.exp(-0.5 * k * k) - im[pos] * tail
+    return np.maximum(out, 0.0)
 
 
 def _forward_of(pay: np.ndarray, amt: np.ndarray, ccy: str, disc, m: MarketData,

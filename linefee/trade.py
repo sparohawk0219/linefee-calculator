@@ -222,6 +222,7 @@ class BankParams:
     op_risk_ilm: float = 1.0             # 내부손실승수 ILM
     op_risk_years: int = 3               # BI 평균 기간 (년)
     processing_cost_krw: float = 0.0     # 건당 처리·관리 비용 (원, 현재가치). "처리 비용" 항목으로 순마진에서 뺀다
+    vm_mpor_days: int = 10               # VM 상대 E/L의 마진 기간 (영업일, M40): 부도 뒤 정산까지 가치 변동 손실. 0이면 미반영
     break_cost_bp: float = 0.0           # Mutual Break(M38) 한쪽만 정산될 때 남는 헤지의 해지·재헤지 비용 (연 bp, 남은 기간 원화 연금계수 x 원화 명목)
     simm_version: str = "2.8+2512"
     rate_vol_scale: float = 1.0
@@ -245,6 +246,8 @@ class BankParams:
                 errs.append(f"{name}은 0 이상")
         if self.op_risk_years < 1:
             errs.append("운영위험 BI 평균 기간은 1년 이상")
+        if not 0 <= self.vm_mpor_days <= 250:
+            errs.append("VM 상대 E/L 마진 기간은 0~250영업일")
         if not 0.0 <= self.bond_vm_haircut < 1.0:
             errs.append("채권 VM 담보차감률은 0% 이상 100% 미만")
         return errs
