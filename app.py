@@ -896,17 +896,38 @@ def _blank_row() -> dict:
             "sales_eok": "", "vm_collateral": ""}
 
 
+ADM_FORM_KEYS = ("adm_m_name", "adm_m_grade", "adm_m_csa", "adm_m_pd", "adm_m_rw", "adm_m_sector", "adm_m_dealer",
+                 "adm_m_vm", "adm_m_rwm", "adm_m_sales", "adm_m_coll")
+
+
+def _form_of(row: dict) -> dict:
+    """마스터 행을 입력 칸 값으로 (on_pick이 채우는 값과 같다)."""
+    return {"adm_m_name": row["name"], "adm_m_grade": row["grade"], "adm_m_csa": row["csa"],
+            "adm_m_pd": float(row["pd_pct"]), "adm_m_rw": float(row["credit_rw_pct"]),
+            "adm_m_sector": row["ba_cva_sector"], "adm_m_dealer": store.is_dealer(row),
+            "adm_m_vm": (row.get("vm_ccy") or "").strip().upper() or VM_BLANK,
+            "adm_m_rwm": row.get("rw_method") or store.RW_METHODS[0],
+            "adm_m_sales": str(row.get("sales_eok") or ""), "adm_m_coll": store.vm_collateral(row)}
+
+
 def on_pick():
     pick = ss["adm_m_pick"]
     row = ss["adm_master"].get(pick) if pick != NEW_ROW else None
-    row = row or _blank_row()
-    ss["adm_m_name"], ss["adm_m_grade"], ss["adm_m_csa"] = row["name"], row["grade"], row["csa"]
-    ss["adm_m_pd"], ss["adm_m_rw"] = float(row["pd_pct"]), float(row["credit_rw_pct"])
-    ss["adm_m_sector"], ss["adm_m_dealer"] = row["ba_cva_sector"], store.is_dealer(row)
-    ss["adm_m_vm"] = (row.get("vm_ccy") or "").strip().upper() or VM_BLANK
-    ss["adm_m_rwm"] = row.get("rw_method") or store.RW_METHODS[0]
-    ss["adm_m_sales"] = str(row.get("sales_eok") or "")
-    ss["adm_m_coll"] = store.vm_collateral(row)
+    ss.update(_form_of(row or _blank_row()))
+
+
+def unapplied_form() -> str | None:
+    """입력 칸에 [추가·수정]으로 초안에 넣지 않은 값이 남아 있으면 그 상대방 이름 (저장 버튼은 초안만 쓴다).
+    새 상대방은 이름을 적었는데 초안에 그 이름이 없을 때, 기존 상대방은 칸 값이 초안의 그 행과 다를 때."""
+    pick, draft = ss.get("adm_m_pick", NEW_ROW), ss.get("adm_master", {})
+    name = (ss.get("adm_m_name") or "").strip()
+    row = draft.get(pick) if pick != NEW_ROW else draft.get(name)
+    if row is None:
+        return name or None
+    want = _form_of(row)
+    now = {k: ss.get(k) for k in ADM_FORM_KEYS}
+    now["adm_m_name"] = name
+    return None if now == want else (name or pick)
 
 
 def on_apply():
@@ -1031,6 +1052,9 @@ if admin:
                   help="저장하지 않은 마스터 변경을 모두 버리고 저장된 마스터로 되돌린다")
         save_clicked = b4.button("마스터·파라미터 저장", key="adm_save", type="primary", icon=":material/save:",
                                  width="stretch", help="이 마스터와 사이드바의 은행 파라미터·시뮬레이션을 함께 저장한다")
+        _pending = unapplied_form()
+        if _pending:
+            st.caption(f":orange[입력 칸의 {_pending} 값이 아직 초안에 없습니다. [추가·수정]을 눌러야 저장에 들어갑니다.]")
         if _dirty:
             st.caption(":orange[저장하지 않은 변경이 있습니다 (마스터 또는 사이드바 파라미터). 저장해야 계산에 쓰입니다.]")
         if "_adm_msg" in ss:
@@ -1040,6 +1064,9 @@ if admin:
             errs = draft_params.problems()
             if not draft:
                 errs.append("마스터에 상대방이 하나 이상 있어야 함")
+            if _pending:   # 칸에만 적고 [추가·수정]을 누르지 않은 채 저장하면 그 입력이 조용히 빠진다
+                errs.append(f"입력 칸의 {_pending} 값을 초안에 넣지 않았음. 먼저 [추가·수정]을 누르세요 "
+                            "(버리려면 '수정·삭제할 상대방'을 다시 고르면 칸이 초안 값으로 돌아갑니다)")
             if errs:
                 st.error("저장하지 않았습니다: " + " / ".join(errs))
             else:
