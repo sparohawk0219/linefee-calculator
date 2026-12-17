@@ -30,7 +30,9 @@ from market_data import years_ago
 from . import curves as cv
 from .curves import Curve
 
-SNAPSHOT = Path(__file__).with_name("market_snapshot.json")
+# 스냅샷 폴더. LINEFEE_SNAPSHOT_DIR이 있으면 그 폴더(golden_check가 고정 스냅샷으로 계산할 때), 없으면 이 패키지 폴더
+SNAPSHOT_DIR = Path(os.environ["LINEFEE_SNAPSHOT_DIR"]) if os.environ.get("LINEFEE_SNAPSHOT_DIR") else Path(__file__).parent
+SNAPSHOT = SNAPSHOT_DIR / "market_snapshot.json"
 CURRENCIES = ("KRW", "USD", "JPY")
 YEARS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 20, 25, 30]
 SHORT_OIS = {"1W": "1Z", "1M": "A", "2M": "B", "3M": "C", "6M": "F", "9M": "I", "18M": "1F"}
@@ -58,7 +60,13 @@ TICKERS = {
     "vol_USDJPY": {n: f"USDJPYV{n}Y Curncy" for n in VOL_TENORS},
 }
 # 스왑션 ATM 정규 변동성 (bp, 콜러블 M32). 커브 스냅샷과 따로 swaption_snapshot.json에 둔다 (기존 거래 값은 바뀌지 않음)
-SWPT_SNAPSHOT = Path(__file__).with_name("swaption_snapshot.json")
+SWPT_SNAPSHOT = SNAPSHOT_DIR / "swaption_snapshot.json"
+
+
+def _no_pinned_write():
+    """고정 스냅샷 폴더로 돌린 프로세스(golden)에서는 새로 받지 않는다 (기준 스냅샷을 덮어쓰지 않게)."""
+    if os.environ.get("LINEFEE_SNAPSHOT_DIR"):
+        raise RuntimeError("LINEFEE_SNAPSHOT_DIR(고정 스냅샷)로 실행 중에는 블룸버그에서 새로 받지 않습니다.")
 SWPT_EXPIRIES = ["1M", "3M", "6M", "1Y", "2Y", "3Y", "4Y", "5Y", "7Y", "10Y", "12Y", "15Y", "20Y", "25Y", "30Y"]
 SWPT_TENORS = [1, 2, 3, 4, 5, 7, 10, 12, 15, 20, 25, 30]
 _SWPT_LETTER = {10: "J", 12: "L", 15: "O", 20: "T", 25: "Y", 30: "Z"}   # 만기 10년 이상 + 기간 10년 이상 티커의 만기 코드
@@ -227,6 +235,7 @@ def fetch(years: int = 5, path: Path = SNAPSHOT) -> dict:
 
     필수 호가(OPTIONAL_GROUPS 밖)가 하나라도 없으면 ValueError로 멈추고 기존 파일을 덮어쓰지 않는다.
     """
+    _no_pinned_write()
     from bbg import bdh, bdp
 
     tickers = [t for group in TICKERS.values() for t in group.values()]
@@ -306,6 +315,7 @@ def fetch_swaptions(path: Path = SWPT_SNAPSHOT) -> dict:
 
     원화 CD 스왑션은 블룸버그에서 값이 없어(2026-12-02 확인) 로컬 파일(swaption_vol_KRW.csv)로 넣는다.
     """
+    _no_pinned_write()
     from bbg import bdp
 
     want = {(e, n): swpt_ticker_usd(e, n) for e in SWPT_EXPIRIES for n in SWPT_TENORS}

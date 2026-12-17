@@ -8,8 +8,13 @@
     python tools/golden_check.py --ui --baseline local/a2/after_L-002.json  # 그 파일과 비교 (항목별 증분 확인)
 
 기준값은 local/golden_baseline.json (gitignore, 커밋 금지: docs/DECISIONS.md O2).
-worktree에서 실행해도 메인 체크아웃의 local/과 시장 스냅샷을 쓴다. 스냅샷이 worktree에 없으면
-메인에서 복사한다 (gitignore 대상이라 diff에 잡히지 않는다).
+
+시장 스냅샷은 고정이다: 최신 커브·스왑션은 local/golden_snapshot/의 두 파일(2026-12-11 16:12 재수신본)을
+LINEFEE_SNAPSHOT_DIR로 읽는다. 화면에서 블룸버그로 새로 받아도 golden은 바뀌지 않는다.
+회귀 기준(엔/원, 루트 market_snapshot.json)은 새로 받을 수 없는 고정 파일이라 그대로 쓴다.
+    python tools/golden_check.py --ui --live   # 지금 받아 둔 최신 스냅샷으로 (비교용, --write 불가)
+기준 시장을 옮기려면 새 스냅샷 두 파일을 local/golden_snapshot/에 복사한 뒤 사용자 승인을 받고 --write --ui.
+worktree에서 실행해도 메인 체크아웃의 local/을 쓴다. 회귀 기준 스냅샷이 worktree에 없으면 메인에서 복사한다.
 
 층:
   engine  linefee를 직접 호출. 거래 8건 x 지표(첫날 이익, 비용 항목, 순마진, 손익분기)
@@ -30,14 +35,40 @@ sys.path.insert(0, str(ROOT))
 BASELINE = "golden_baseline.json"
 SNAPSHOTS = ["market_snapshot.json", "linefee/market_snapshot.json",   # legacy(엔/원 검토), latest
              "linefee/swaption_snapshot.json"]                          # 스왑션 변동성 (콜러블, M32)
+PIN_DIR = "golden_snapshot"                    # local/ 아래. 최신·스왑션 스냅샷의 고정본 (linefee/ 두 파일)
+PINNED = ("linefee/market_snapshot.json", "linefee/swaption_snapshot.json")
 REL_TOL, ABS_TOL = 1e-9, 1e-3     # 원 단위 값. 같은 코드·시드·스냅샷이면 비트 단위로 같아야 한다
 SEED, N_PATHS = 11, 5000          # BankParams 기본값과 같다. 여기서 명시해 기본값이 바뀌어도 고정
 
 
-def ensure_snapshots():
-    """worktree에는 gitignore된 스냅샷이 없다. 메인 체크아웃에서 복사한다."""
+def snapshot_path(rel: str, live: bool) -> Path:
+    """이 실행이 읽는 스냅샷 파일. 고정 모드면 최신·스왑션은 local/golden_snapshot/의 고정본."""
+    return ROOT / rel if live or rel not in PINNED else local_dir() / PIN_DIR / Path(rel).name
+
+
+def pin_snapshots(live: bool):
+    """엔진이 최신·스왑션 스냅샷을 고정 폴더에서 읽게 한다 (linefee를 import하기 전에 불러야 한다).
+    데이터 폴더도 빈 임시 폴더로: 로컬 KRW 스왑션 CSV 같은 데이터 폴더 파일이 엔진 층 값에 끼지 않게."""
+    import os
+    import tempfile
+    os.environ["LINEFEE_DATA_DIR"] = tempfile.mkdtemp(prefix="linefee_golden_")
+    if live:
+        os.environ.pop("LINEFEE_SNAPSHOT_DIR", None)
+        return
+    d = local_dir() / PIN_DIR
+    missing = [str(d / Path(rel).name) for rel in PINNED if not (d / Path(rel).name).exists()]
+    if missing:
+        sys.exit("golden 고정 스냅샷이 없습니다: " + ", ".join(missing)
+                 + " (local/snapshots/의 보관본을 복사한다. 최신 스냅샷으로 비교하려면 --live)")
+    os.environ["LINEFEE_SNAPSHOT_DIR"] = str(d)
+
+
+def ensure_snapshots(live: bool = True):
+    """worktree에는 gitignore된 스냅샷이 없다. 메인 체크아웃에서 복사한다 (고정 모드는 회귀 기준만)."""
     src_root = main_root()
     for rel in SNAPSHOTS:
+        if not live and rel in PINNED:
+            continue
         dst = ROOT / rel
         if not dst.exists():
             src = src_root / rel
@@ -46,8 +77,8 @@ def ensure_snapshots():
             shutil.copy2(src, dst)
 
 
-def snapshot_hashes() -> dict:
-    return {rel: hashlib.sha256((ROOT / rel).read_bytes()).hexdigest()[:16] for rel in SNAPSHOTS}
+def snapshot_hashes(live: bool) -> dict:
+    return {rel: hashlib.sha256(snapshot_path(rel, live).read_bytes()).hexdigest()[:16] for rel in SNAPSHOTS}
 
 
 # ---------------------------------------------------------------------------
@@ -213,6 +244,7 @@ def ui_layer(only=None) -> dict:
 
     # 화면이 읽는 데이터 디렉터리를 빈 임시 폴더로 돌린다: 로컬 상대방 마스터(data/counterparties.csv)와 관리자가 저장한
     # 은행 파라미터가 있어도 가명 샘플 마스터 + 엔진 기본값으로 계산한다 (tools/prompts/B_COMMON.md "화면 계약")
+    # 시장 스냅샷은 main의 pin_snapshots가 정한 폴더(LINEFEE_SNAPSHOT_DIR)를 화면도 그대로 읽는다
     os.environ["LINEFEE_DATA_DIR"] = tempfile.mkdtemp(prefix="linefee_golden_")
     res = {}
     if (ROOT / "ui" / "testing.py").exists():
@@ -281,14 +313,21 @@ def main():
     ap.add_argument("--only", nargs="*", help="이 이름의 거래만")
     ap.add_argument("--baseline", default=None, help=f"기준값 파일 (기본 local/{BASELINE})")
     ap.add_argument("--save", default=None, help="지금 값을 이 파일에 저장한다 (기준값 파일은 건드리지 않는다)")
+    ap.add_argument("--live", action="store_true",
+                    help=f"고정 스냅샷(local/{PIN_DIR}/) 대신 지금 받아 둔 최신 스냅샷으로 계산한다 (--write 불가)")
     a = ap.parse_args()
+    if a.write and a.live:
+        sys.exit("--write 는 --live 와 함께 쓸 수 없습니다 (기준값은 고정 스냅샷으로만 쓴다. "
+                 f"기준 시장을 옮기려면 새 스냅샷을 local/{PIN_DIR}/에 복사한다)")
 
-    ensure_snapshots()
+    pin_snapshots(a.live)
+    ensure_snapshots(a.live)
     path = Path(a.baseline) if a.baseline else local_dir() / BASELINE
     if not path.is_absolute():
         path = local_dir().parent / path        # 상대 경로는 메인 체크아웃 기준
-    print(f"체크아웃 {ROOT}\n기준값   {path}")
-    now = {"meta": {"seed": SEED, "n_paths": N_PATHS, "snapshots": snapshot_hashes()},
+    print(f"체크아웃 {ROOT}\n기준값   {path}\n스냅샷   "
+          + ("최신 (--live)" if a.live else f"고정 {local_dir() / PIN_DIR}"))
+    now = {"meta": {"seed": SEED, "n_paths": N_PATHS, "snapshots": snapshot_hashes(a.live)},
            "engine": engine_layer(a.only)}
     if a.ui:
         now["ui"] = ui_layer(a.only)
