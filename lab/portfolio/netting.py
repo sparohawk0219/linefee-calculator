@@ -1,0 +1,155 @@
+"""상계 집합 단위 원가 vs 건별(Naked) 원가 비교 — 실험용 (lab/portfolio, README). 라인피 계산기와 별도다.
+
+고객 한 명(무담보)과의 여러 거래를 같은 시나리오 경로에서 평가해, 상계 효과가 생기는 고객 쪽 항목만 다시 계산한다.
+  - E/L (고객): 상계 집합 가치 합의 양(+) 부분 x PD x LGD (pricing.run과 같은 가중치)
+  - KVA (고객 신용), KVA (고객 CVA): 상계 집합 SA-CCR EAD (환율 자산군, 통화쌍별 헤징셋, 감독 델타 부호로 상계)
+    RC = max(V 합, 0), 승수는 V 합과 AddOn 합으로, EAD = 1.4 x (RC + 승수 x AddOn)
+    BA-CVA 유효만기 M = 조정명목 가중 평균 잔존만기 (별표3 126, 거래별 하한 10영업일). M x DF(M)이 M에 대해 오목이라
+    만기가 다른 같은 방향 거래를 묶으면 CVA 자본이 건별 합보다 커질 수 있다 (E/L·EAD는 항상 건별 합 이하)
+건별과 같다고 보는 항목(상계 효과 없음): FVA (대칭 FTP라 선형), 딜러 쪽 비용(헤지별 단독, VM+IM),
+  미수에 묶인 자본, 운영위험. 상품은 통화스왑·FX 선도(SA-CCR 환율 자산군, KRW 다리 하나)만, 고객 CSA는 없음만.
+"""
+from dataclasses import dataclass
+
+import numpy as np
+
+from linefee.engine import simulate, trade_value_paths
+from linefee.market import MarketData
+from linefee.pricing import _el_weights, _kva_weights
+from linefee.regcap import FX_SF, capital_paths, credit_rw_profile, floor_remaining, fx_adjusted_notional, sa_ccr_ead
+from linefee.trade import BankParams
+
+ITEMS = ("E/L (고객)", "KVA (고객 신용)", "KVA (고객 CVA)")
+
+
+def fx_delta(trade) -> float:
+    """SA-CCR 감독 델타 (환율 자산군): 은행이 외화를 받으면 +1 (환율 상승 시 이익), 주면 -1."""
+    foreign = [l for l in trade.legs if l.ccy != "KRW"]
+    return foreign[0].sign
+
+
+def check_deals(deals: list) -> None:
+    client = deals[0][1].client
+    for name, d in deals:
+        tr = d.client_trade
+        if tr.product not in ("CCS", "FXFWD") or tr.call is not None or tr.form != "swap":
+            raise ValueError(f"{name}: 통화스왑·FX 선도만 지원 (환율 자산군)")
+        if sum(l.ccy != "KRW" for l in tr.legs) != 1 or sum(l.ccy == "KRW" for l in tr.legs) != 1:
+            raise ValueError(f"{name}: KRW 다리 하나 + 외화 다리 하나인 거래만 지원")
+        if d.client.csa.vm or d.client.csa.ccp:
+            raise ValueError(f"{name}: 무담보 고객만 지원")
+        if d.client != client:
+            raise ValueError(f"{name}: 상계 집합은 고객 한 명")
+        if d.mutual_break is not None:
+            raise ValueError(f"{name}: Mutual Break 미지원")
+
+
+@dataclass
+class Setting:
+    """공유 시나리오와 적분 가중치."""
+    m: MarketData
+    p: BankParams
+    s: object
+    times: np.ndarray
+    w_el: np.ndarray
+    w_kva: np.ndarray
+    values: dict          # 거래 이름 -> (경로 x 시점) 고객 거래 가치
+    ends: dict            # 거래 이름 -> 마지막 지급 시점
+    trades: dict          # 거래 이름 -> 고객 거래
+    client: object
+
+
+def setting(deals: list, m: MarketData, p: BankParams) -> Setting:
+    """거래 목록 [(이름, Deal)]의 고객·헤지 통화 전체와 가장 긴 만기로 시나리오를 한 번 만든다 (pricing.run과 같은 식)."""
+    check_deals(deals)
+    ccys = set().union(*[d.client_trade.currencies | d.hedge_trade.currencies for _, d in deals])
+    ends = {n: m.end_time(d.client_trade) for n, d in deals}
+    horizon = max(max(ends.values()), max(m.end_time(d.hedge_trade) for _, d in deals))
+    s = simulate(m, ccys, horizon, p, local=False)
+    times = s.times
+    disc = m.disc["KRW"].df(times)
+    fund_curve = m.local.get("KRW", m.disc["KRW"]) if p.kva_funding == "krw_irs" else m.disc["KRW"]
+    r = -np.diff(np.log(fund_curve.df(times))) / np.diff(times) + p.kva_funding_spread
+    client = deals[0][1].client
+    return Setting(m, p, s, times, _el_weights(times, disc, client.pd, client.lgd),
+                   _kva_weights(times, p.cost_of_capital, r),
+                   {n: trade_value_paths(d.client_trade, m, s) for n, d in deals}, ends,
+                   {n: d.client_trade for n, d in deals}, client)
+
+
+def naked_costs(st: Setting, name: str) -> dict:
+    """거래 한 건 단독 (pricing.run의 고객 쪽 계산과 같은 식, 같은 경로)."""
+    v, tr, end, cp = st.values[name], st.trades[name], st.ends[name], st.client
+    ead = sa_ccr_ead(v, tr, st.times, st.s.fx, cp.csa, np.zeros_like(st.times), end)
+    cap = capital_paths(ead, cp, st.times, st.p, end)
+    return {"E/L (고객)": float((np.maximum(v, 0) @ st.w_el).mean()),
+            "KVA (고객 신용)": float((cap["ccr"] @ st.w_kva).mean()),
+            "KVA (고객 CVA)": float((cap["cva"] @ st.w_kva).mean()),
+            "EE": np.maximum(v, 0).mean(axis=0), "EAD": ead.mean(axis=0)}
+
+
+def netting_ead(st: Setting, names: list) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(V 합, EAD, 유효만기 M) 각 (경로 x 시점). 무담보 상계 집합 SA-CCR (환율 자산군)."""
+    times, fx = st.times, st.s.fx
+    v = sum(st.values[n] for n in names)
+    hedging = {}                     # 통화쌍(외화) -> 유효명목 합 (경로 x 시점, 부호 포함)
+    notional = np.zeros_like(v)      # 조정명목 합 (유효만기 가중치)
+    weighted_m = np.zeros_like(v)
+    alive_any = np.zeros_like(times, dtype=bool)
+    for n in names:
+        tr, end = st.trades[n], st.ends[n]
+        remaining = floor_remaining(np.maximum(end - times, 0.0))
+        mf = np.sqrt(np.minimum(remaining, 1.0))           # 만기 시점 노드·만기 뒤는 0 (단독 계산과 같음)
+        d = fx_adjusted_notional(tr, fx) * (remaining > 0)[None, :]
+        ccy = next(l.ccy for l in tr.legs if l.ccy != "KRW")
+        hedging[ccy] = hedging.get(ccy, 0.0) + fx_delta(tr) * d * mf[None, :]
+        notional += d
+        weighted_m += d * remaining[None, :]
+        alive_any |= times <= end + 1e-9
+    addon = sum(FX_SF * np.abs(en) for en in hedging.values())
+    rc = np.maximum(v, 0.0)
+    mult = np.minimum(1.0, 0.05 + 0.95 * np.exp(np.minimum(v / np.maximum(1.9 * addon, 1e-9), 0.0)))
+    ead = np.where(alive_any[None, :], 1.4 * (rc + mult * addon), 0.0)
+    m_eff = np.where(notional > 0, weighted_m / np.maximum(notional, 1e-300), 0.0)
+    return v, ead, m_eff
+
+
+def netted_costs(st: Setting, names: list) -> dict:
+    """상계 집합 단위 고객 쪽 원가 (원)."""
+    p, cp = st.p, st.client
+    v, ead, m_eff = netting_ead(st, names)
+    dfm = np.where(m_eff > 0, (1 - np.exp(-0.05 * m_eff)) / np.maximum(0.05 * m_eff, 1e-12), 0.0)
+    k_cva = p.ba_cva_ds * cp.cva_rw / p.ba_cva_alpha * m_eff * dfm * ead * p.ba_cva_marginal_factor
+    rw = credit_rw_profile(cp, m_eff)
+    ccr = ead * rw * p.capital_ratio
+    cva = k_cva * 12.5 * p.capital_ratio
+    return {"E/L (고객)": float((np.maximum(v, 0) @ st.w_el).mean()),
+            "KVA (고객 신용)": float((ccr @ st.w_kva).mean()),
+            "KVA (고객 CVA)": float((cva @ st.w_kva).mean()),
+            "EE": np.maximum(v, 0).mean(axis=0), "EAD": ead.mean(axis=0)}
+
+
+def total(c: dict) -> float:
+    return sum(c[k] for k in ITEMS)
+
+
+def compare(st: Setting, names: list) -> dict:
+    """건별 합 vs 상계 집합. 값은 원."""
+    naked = {n: naked_costs(st, n) for n in names}
+    net = netted_costs(st, names)
+    out = {"naked": {n: {k: c[k] for k in ITEMS} for n, c in naked.items()},
+           "naked_sum": {k: sum(c[k] for c in naked.values()) for k in ITEMS},
+           "netted": {k: net[k] for k in ITEMS}}
+    out["naked_sum"]["합계"] = total(out["naked_sum"])
+    out["netted"]["합계"] = total(out["netted"])
+    return out
+
+
+def incremental(st: Setting, book: list, new: str) -> dict:
+    """신규 거래 new의 증분 원가 = 상계 집합(book + new) - 상계 집합(book), 건별 단독 원가와 함께. 값은 원."""
+    before = netted_costs(st, book) if book else {k: 0.0 for k in ITEMS}
+    after = netted_costs(st, book + [new])
+    alone = naked_costs(st, new)
+    inc = {k: after[k] - before[k] for k in ITEMS}
+    inc["합계"] = total(inc)
+    return {"incremental": inc, "naked": {**{k: alone[k] for k in ITEMS}, "합계": total(alone)}}
