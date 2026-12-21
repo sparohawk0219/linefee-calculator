@@ -10,6 +10,7 @@
    CVA KVA는 만기가 다르면 건별 합보다 클 수 있다 (BA-CVA 유효만기 = 명목 가중 평균, M x DF(M) 오목). 만기가 같으면 ≤
 5. 반대 방향 신규 거래의 증분 원가 < 0, 같은 방향 신규 거래 E/L 증분 ≤ 건별
 6. 지원 범위 밖(IRS, 담보 고객)은 거부
+7. 공유 격자 간격은 가장 짧은 거래에 맞춰 줄고, 거래의 마지막 지급 노드는 단독 계산과 같은 규칙(RC만, M = 0)
 """
 import sys
 from pathlib import Path
@@ -96,10 +97,10 @@ def main():
         k = "E/L (고객)"
         c.ok(f"{'+'.join(names)}: E/L 상계 <= 건별 합", cmp_["netted"][k] <= cmp_["naked_sum"][k] * (1 + 1e-12),
              f"{cmp_['netted'][k] / 1e8:.4f}억 vs {cmp_['naked_sum'][k] / 1e8:.4f}억")
-        _, ead_n, _ = pf.netting_ead(st, names)
+        _, ead_n, _, end_n = pf.netting_ead(st, names)
         ead_k = sum(pf.naked_costs(st, n)["EAD"] for n in names)
         c.ok(f"{'+'.join(names)}: 기대 EAD 상계 <= 건별 합 (모든 시점)",
-             bool(np.all(ead_n.mean(axis=0) <= ead_k * (1 + 1e-9) + 1.0)))
+             bool(np.all((ead_n + end_n).mean(axis=0) <= ead_k * (1 + 1e-9) + 1.0)))
     # BA-CVA 유효만기 = 명목 가중 평균. M x DF(M)이 오목이라 만기가 다른 같은 방향 거래를 묶으면 CVA 자본이 건별 합보다 클 수 있다
     cmp_ = pf.compare(st, ["usd5", "jpy30"])
     c.ok("만기 5년 + 30년 같은 방향: CVA KVA 상계 > 건별 합 (유효만기 평균 효과)",
@@ -108,11 +109,11 @@ def main():
     cmp_ = pf.compare(st_same, ["u", "j"])
     c.ok("만기가 같으면 CVA KVA 상계 <= 건별 합", cmp_["netted"]["KVA (고객 CVA)"] <= cmp_["naked_sum"]["KVA (고객 CVA)"] * (1 + 1e-12),
          f"{cmp_['netted']['KVA (고객 CVA)'] / 1e8:.3f}억 vs {cmp_['naked_sum']['KVA (고객 CVA)'] / 1e8:.3f}억")
-    _, ead_sum, _ = pf.netting_ead(st, ["usd10", "usd7_rev"])
+    _, ead_sum, _, end_sum = pf.netting_ead(st, ["usd10", "usd7_rev"])
     ead_naked = sum(pf.naked_costs(st, n)["EAD"] for n in ("usd10", "usd7_rev"))
     c.ok("같은 통화쌍 반대 방향: t=0 EAD < 건별 합", ead_sum.mean(axis=0)[0] < 0.8 * ead_naked[0],
          f"{ead_sum.mean(axis=0)[0] / 1e8:.1f}억 vs {ead_naked[0] / 1e8:.1f}억")
-    _, ead_x, _ = pf.netting_ead(st, ["usd5", "jpy30"])
+    _, ead_x, _, end_x = pf.netting_ead(st, ["usd5", "jpy30"])
     ead_xn = sum(pf.naked_costs(st, n)["EAD"] for n in ("usd5", "jpy30"))
     c.ok("다른 통화쌍 같은 방향: t=0 EAD = 건별 합 (헤징셋 간 상계 없음, 가치 모두 0 근처)",
          rel(ead_x.mean(axis=0)[0], ead_xn[0]) < 0.02, f"{ead_x.mean(axis=0)[0] / 1e8:.1f}억 vs {ead_xn[0] / 1e8:.1f}억")
@@ -140,6 +141,20 @@ def main():
             c.ok(f"{label} 거부", False)
         except ValueError as e:
             c.ok(f"{label} 거부", True, str(e))
+    print("7. 공유 격자와 마지막 지급 노드")
+    st = pf.setting([("long", deal(m, ccs(m, "USD", 1e8, 10))), ("fwd", deal(m, fxfwd(m, 1e8, 1)))], m, P)
+    dt = float(np.diff(st.times).max())
+    c.ok("1년 선도가 있으면 격자 간격 <= 선도 만기 / 20", dt <= st.ends["fwd"] / 20 + 1e-9, f"dt {dt:.4f}")
+    _, ead_b, m_b, end_b = pf.netting_ead(st, ["long", "fwd"])
+    _, ead_l, m_l, end_l = pf.netting_ead(st, ["long"])
+    after = st.times > st.ends["fwd"] + 1e-9
+    c.ok("선도 만기 뒤: 상계 집합 EAD·유효만기 = 장기 거래만", bool(np.allclose(ead_b[:, after], ead_l[:, after])
+                                                          and np.allclose(m_b[:, after], m_l[:, after])))
+    at = np.abs(st.times - st.ends["fwd"]) <= 1e-9
+    if at.any():
+        c.ok("선도 마지막 지급 노드: 선도 RC는 따로 (1.4 x max(V, 0)), 집합 유효만기는 장기 거래만",
+             bool(np.allclose(end_b[:, at], 1.4 * np.maximum(st.values["fwd"][:, at], 0))
+                  and np.allclose(m_b[:, at], m_l[:, at])))
     print(f"경로 {P.n_paths}, 시장 {m.as_of}, EE 배열 {np.asarray(net['EE']).shape}")
     c.finish()
 

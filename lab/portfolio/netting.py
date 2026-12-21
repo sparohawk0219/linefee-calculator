@@ -9,7 +9,7 @@
 건별과 같다고 보는 항목(상계 효과 없음): FVA (대칭 FTP라 선형), 딜러 쪽 비용(헤지별 단독, VM+IM),
   미수에 묶인 자본, 운영위험. 상품은 통화스왑·FX 선도(SA-CCR 환율 자산군, KRW 다리 하나)만, 고객 CSA는 없음만.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -59,12 +59,24 @@ class Setting:
     client: object
 
 
+DT_PER_SHORTEST = 20     # 가장 짧은 거래 만기를 이 개수 이상의 구간으로 (공유 격자에서 단기 거래 적분 정확도)
+DT_FLOOR = 1 / 24        # 격자 간격 하한 (년, 메모리·시간)
+
+
+def grid_dt(ends: dict, p: BankParams) -> float:
+    """공유 격자 간격: min(BankParams.dt, max(최단 만기 / 20, 1/24년)). 단독 계산(pricing.run)은 자기 만기로 격자를 만들지만
+    상계 집합은 가장 긴 만기 격자 하나를 써서, 0.25년 간격이면 1년 이하 거래가 노드 몇 개로만 적분된다."""
+    return min(p.dt, max(min(ends.values()) / DT_PER_SHORTEST, DT_FLOOR))
+
+
 def setting(deals: list, m: MarketData, p: BankParams) -> Setting:
-    """거래 목록 [(이름, Deal)]의 고객·헤지 통화 전체와 가장 긴 만기로 시나리오를 한 번 만든다 (pricing.run과 같은 식)."""
+    """거래 목록 [(이름, Deal)]의 고객·헤지 통화 전체와 가장 긴 만기로 시나리오를 한 번 만든다 (pricing.run과 같은 식).
+    격자 간격은 grid_dt (가장 짧은 거래에 맞춰 줄인다)."""
     check_deals(deals)
     ccys = set().union(*[d.client_trade.currencies | d.hedge_trade.currencies for _, d in deals])
     ends = {n: m.end_time(d.client_trade) for n, d in deals}
     horizon = max(max(ends.values()), max(m.end_time(d.hedge_trade) for _, d in deals))
+    p = replace(p, dt=grid_dt(ends, p))
     s = simulate(m, ccys, horizon, p, local=False)
     times = s.times
     disc = m.disc["KRW"].df(times)
@@ -88,45 +100,55 @@ def naked_costs(st: Setting, name: str) -> dict:
             "EE": np.maximum(v, 0).mean(axis=0), "EAD": ead.mean(axis=0)}
 
 
-def netting_ead(st: Setting, names: list) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """(V 합, EAD, 유효만기 M) 각 (경로 x 시점). 무담보 상계 집합 SA-CCR (환율 자산군)."""
+def netting_ead(st: Setting, names: list) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """(V 합, EAD, 유효만기 M, 만기 노드 EAD) 각 (경로 x 시점). 무담보 상계 집합 SA-CCR (환율 자산군).
+
+    거래의 마지막 지급 노드(잔존 0)에서는 단독 계산과 같은 규칙: 그 거래의 결제 직전 가치는 RC = max(V, 0)만 남고 M = 0
+    (CVA 0). 상계 집합의 RC·승수·유효만기는 잔존이 남은 거래로만 계산하고, 만기 노드 거래는 따로 둔다 (end_ead).
+    E/L은 결제 직전 가치까지 상계 집합 합으로 본다 (V 합에 포함).
+    """
     times, fx = st.times, st.s.fx
     v = sum(st.values[n] for n in names)
-    hedging = {}                     # 통화쌍(외화) -> 유효명목 합 (경로 x 시점, 부호 포함)
-    notional = np.zeros_like(v)      # 조정명목 합 (유효만기 가중치)
+    v_live = np.zeros_like(v)         # 잔존이 남은 거래의 가치 합
+    end_ead = np.zeros_like(v)        # 마지막 지급 노드 거래의 단독 RC (x 1.4)
+    hedging = {}                      # 통화쌍(외화) -> 유효명목 합 (경로 x 시점, 부호 포함)
+    notional = np.zeros_like(v)       # 조정명목 합 (유효만기 가중치)
     weighted_m = np.zeros_like(v)
-    alive_any = np.zeros_like(times, dtype=bool)
     for n in names:
         tr, end = st.trades[n], st.ends[n]
-        remaining = floor_remaining(np.maximum(end - times, 0.0))
-        mf = np.sqrt(np.minimum(remaining, 1.0))           # 만기 시점 노드·만기 뒤는 0 (단독 계산과 같음)
-        d = fx_adjusted_notional(tr, fx) * (remaining > 0)[None, :]
+        raw = end - times
+        live = raw > 1e-9
+        at_end = np.abs(raw) <= 1e-9
+        remaining = floor_remaining(np.maximum(raw, 0.0))
+        mf = np.sqrt(np.minimum(remaining, 1.0))
+        d = fx_adjusted_notional(tr, fx) * live[None, :]
         ccy = next(l.ccy for l in tr.legs if l.ccy != "KRW")
         hedging[ccy] = hedging.get(ccy, 0.0) + fx_delta(tr) * d * mf[None, :]
         notional += d
         weighted_m += d * remaining[None, :]
-        alive_any |= times <= end + 1e-9
+        v_live += st.values[n] * live[None, :]
+        end_ead += 1.4 * np.maximum(st.values[n], 0.0) * at_end[None, :]
     addon = sum(FX_SF * np.abs(en) for en in hedging.values())
-    rc = np.maximum(v, 0.0)
-    mult = np.minimum(1.0, 0.05 + 0.95 * np.exp(np.minimum(v / np.maximum(1.9 * addon, 1e-9), 0.0)))
-    ead = np.where(alive_any[None, :], 1.4 * (rc + mult * addon), 0.0)
+    rc = np.maximum(v_live, 0.0)
+    mult = np.minimum(1.0, 0.05 + 0.95 * np.exp(np.minimum(v_live / np.maximum(1.9 * addon, 1e-9), 0.0)))
+    ead = np.where(notional > 0, 1.4 * (rc + mult * addon), 0.0)
     m_eff = np.where(notional > 0, weighted_m / np.maximum(notional, 1e-300), 0.0)
-    return v, ead, m_eff
+    return v, ead, m_eff, end_ead
 
 
 def netted_costs(st: Setting, names: list) -> dict:
     """상계 집합 단위 고객 쪽 원가 (원)."""
     p, cp = st.p, st.client
-    v, ead, m_eff = netting_ead(st, names)
+    v, ead, m_eff, end_ead = netting_ead(st, names)
     dfm = np.where(m_eff > 0, (1 - np.exp(-0.05 * m_eff)) / np.maximum(0.05 * m_eff, 1e-12), 0.0)
     k_cva = p.ba_cva_ds * cp.cva_rw / p.ba_cva_alpha * m_eff * dfm * ead * p.ba_cva_marginal_factor
     rw = credit_rw_profile(cp, m_eff)
-    ccr = ead * rw * p.capital_ratio
+    ccr = (ead * rw + end_ead * credit_rw_profile(cp, np.zeros_like(m_eff))) * p.capital_ratio
     cva = k_cva * 12.5 * p.capital_ratio
     return {"E/L (고객)": float((np.maximum(v, 0) @ st.w_el).mean()),
             "KVA (고객 신용)": float((ccr @ st.w_kva).mean()),
             "KVA (고객 CVA)": float((cva @ st.w_kva).mean()),
-            "EE": np.maximum(v, 0).mean(axis=0), "EAD": ead.mean(axis=0)}
+            "EE": np.maximum(v, 0).mean(axis=0), "EAD": (ead + end_ead).mean(axis=0)}
 
 
 def total(c: dict) -> float:
