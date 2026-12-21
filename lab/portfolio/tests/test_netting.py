@@ -11,6 +11,7 @@
 5. 반대 방향 신규 거래의 증분 원가 < 0, 같은 방향 신규 거래 E/L 증분 ≤ 건별
 6. 지원 범위 밖(IRS, 담보 고객)은 거부
 7. 공유 격자 간격은 가장 짧은 거래에 맞춰 줄고, 거래의 마지막 지급 노드는 단독 계산과 같은 규칙(RC만, M = 0)
+8. 채권 VM 고객(IM 없음): 1건 = pricing.run, 2건 = 2배, 정반대 = 0, 집합 E/L·기대 EAD <= 건별 합
 """
 import sys
 from pathlib import Path
@@ -133,8 +134,8 @@ def main():
     irs = Trade([Leg("KRW", 1e10, "receive", rate=0.03, discount="local"),
                  Leg("KRW", 1e10, "pay", kind="float", discount="local")], 5.0, "IRS")
     for label, bad in [("IRS", [("x", build_deal(irs, PUBLIC, DEALER))]),
-                       ("담보 고객", [("x", deal(m, ccs(m, "USD", 1e8, 5),
-                                                 Counterparty("담보 고객", 0.2, 0.05, 0.001, 0.6, CSA(vm=True))))]),
+                       ("IM 고객", [("x", deal(m, ccs(m, "USD", 1e8, 5),
+                                                 Counterparty("IM 고객", 0.2, 0.05, 0.001, 0.6, CSA(vm=True, im=True))))]),
                        ("고객 둘", [("x", deal(m, ccs(m, "USD", 1e8, 5))), ("y", deal(m, ccs(m, "USD", 1e8, 5), CORP_IRB))])]:
         try:
             pf.check_deals(bad)
@@ -155,6 +156,34 @@ def main():
         c.ok("선도 마지막 지급 노드: 선도 RC는 따로 (1.4 x max(V, 0)), 집합 유효만기는 장기 거래만",
              bool(np.allclose(end_b[:, at], 1.4 * np.maximum(st.values["fwd"][:, at], 0))
                   and np.allclose(m_b[:, at], m_l[:, at])))
+    print("8. 채권 VM 고객")
+    ins = Counterparty("채권 VM 보험사", 0.0, BA_CVA_RW[FIN][0], 0.0005, 0.6,
+                       CSA(vm=True, vm_collateral="bond", vm_haircut=0.02), irb=True, irb_lgd=0.45)
+    rev = lambda n, t: ccs(m, "USD", n, t, recv_krw=False)   # 보험사: 당행 외화 수취 / 원화 지급
+    for label, tr in [("USD/KRW 5년", rev(1e8, 5)), ("USD/KRW 10년", rev(1e8, 10))]:
+        d = deal(m, tr, ins)
+        st = pf.setting([("a", d)], m, P)
+        nk, nt = pf.naked_costs(st, "a"), pf.netted_costs(st, ["a"])
+        r = run(d, m, P).costs
+        for k in pf.ITEMS:
+            want = r.get(k, 0.0)
+            c.ok(f"채권 VM {label} {k}: 건별 = run", rel(nk[k], want) < 1e-9, f"{nk[k]:.0f} vs {want:.0f}")
+            c.ok(f"채권 VM {label} {k}: 상계 집합 = 건별", rel(nt[k], nk[k]) < 1e-9, f"{nt[k]:.0f}")
+    tr = rev(1e8, 5)
+    st = pf.setting([("a", deal(m, tr, ins)), ("b", deal(m, tr, ins)), ("c", deal(m, tr.mirrored(), ins)),
+                     ("d", deal(m, rev(1e8, 10), ins)), ("e", deal(m, ccs(m, "JPY", 1e10, 3, recv_krw=False), ins))], m, P)
+    one, two = pf.naked_costs(st, "a"), pf.netted_costs(st, ["a", "b"])
+    for k in pf.ITEMS:
+        c.ok(f"채권 VM {k}: 2건 = 2 x 1건", rel(two[k], 2 * one[k]) < 1e-9)
+    net = pf.netted_costs(st, ["a", "c"])
+    c.ok("채권 VM 정반대 두 거래 → 0", pf.total(net) < 1e-6 * pf.total(one), f"{pf.total(net):.3g}")
+    names = ["a", "d", "e"]
+    cmp_ = pf.compare(st, names)
+    c.ok("채권 VM 상계 집합 E/L <= 건별 합", cmp_["netted"]["E/L (고객)"] <= cmp_["naked_sum"]["E/L (고객)"] * (1 + 1e-12),
+         f"{cmp_['netted']['E/L (고객)'] / 1e8:.4f}억 vs {cmp_['naked_sum']['E/L (고객)'] / 1e8:.4f}억")
+    _, ead_n, _, end_n = pf.netting_ead(st, names)
+    ead_k = sum(pf.naked_costs(st, n)["EAD"] for n in names)
+    c.ok("채권 VM 기대 EAD 상계 <= 건별 합 (모든 시점)", bool(np.all((ead_n + end_n).mean(axis=0) <= ead_k * (1 + 1e-9) + 1.0)))
     print(f"경로 {P.n_paths}, 시장 {m.as_of}, EE 배열 {np.asarray(net['EE']).shape}")
     c.finish()
 

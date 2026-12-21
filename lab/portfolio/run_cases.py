@@ -64,7 +64,10 @@ def main():
     ap.add_argument("--paths", type=int, default=10000)
     ap.add_argument("--out", default=str(ROOT / "local" / "lab" / "portfolio" / "cases.json"))
     ap.add_argument("--no-run", action="store_true", help="거래별 전체 원가(pricing.run) 계산 생략 (빠름)")
+    ap.add_argument("--dt-div", type=float, default=pf.DT_PER_SHORTEST, help="격자: 최단 만기 / 이 값 (dt 민감도)")
+    ap.add_argument("--dt-floor", type=float, default=pf.DT_FLOOR, help="격자 간격 하한 (년)")
     a = ap.parse_args()
+    pf.DT_PER_SHORTEST, pf.DT_FLOOR = a.dt_div, a.dt_floor
     cases = load_cases(a.only)
     pool = dict(common.TRADES)
     for stem, _, extra in cases:
@@ -79,7 +82,7 @@ def main():
         lst += [n for n in names if n not in lst]
 
     p = BankParams(n_paths=a.paths)
-    out = {"n_paths": p.n_paths, "clients": {k: common.CLIENTS[k].name for k in used}, "trades": {}, "cases": []}
+    out = {"n_paths": p.n_paths, "dt_div": a.dt_div, "dt_floor": a.dt_floor, "clients": {k: common.CLIENTS[k].name for k in used}, "trades": {}, "cases": []}
     deals = {}
     for cl, names in used.items():
         m = load()
