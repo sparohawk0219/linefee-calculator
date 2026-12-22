@@ -830,8 +830,8 @@ with st.sidebar:
                                     key="adm_im_spread")
         bond_h = st.number_input("채권 VM 담보차감률 (%)", value=round(sp.bond_vm_haircut * 100, 6), min_value=0.0,
                                  max_value=99.9, step=0.5, key="adm_bond_haircut",
-                                 help="마스터 VM 담보 종류가 채권인 상대(M37)의 SA-CCR 추가 차감률. 0보다 크면 받은 채권 (1 - h), "
-                                      "낸 채권 (1 + h)로 보고 RC = max(h x |시가| - NICA, 0). 기본 0 = 현금 VM과 같음 "
+                                 help="마스터 VM 담보 종류가 채권인 상대(M37)의 SA-CCR 추가 차감률. 0보다 크면 받은 채권만 (1 - h)로 보고 "
+                                      "RC = max(h x max(시가, 0) - NICA, 0). 낸 채권은 질권설정이라 차감하지 않는다. 기본 0 = 현금 VM과 같음 "
                                       "(CSA 적격담보 금액에 차감률이 이미 반영). 조달(FVA)은 무담보 상대와 같다")
         op_bic = st.number_input("운영위험 BI 한계계수 BIC (%)", value=round(sp.op_risk_bic * 100, 6), min_value=0.0,
                                  step=1.0, key="adm_op_bic",

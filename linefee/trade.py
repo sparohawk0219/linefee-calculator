@@ -214,7 +214,7 @@ class BankParams:
     ba_cva_ds: float = 0.65
     ba_cva_alpha: float = 1.4
     im_funding_spread: float = 0.0       # 낸 IM 조달 비용 (MVA)
-    bond_vm_haircut: float = 0.0         # 채권 VM 추가 담보차감률 h (M37): h > 0이면 SA-CCR RC = max(h|V| - NICA, 0).
+    bond_vm_haircut: float = 0.0         # 채권 VM 추가 담보차감률 h (M37): h > 0이면 받은 채권만 차감: SA-CCR RC = max(h x max(V, 0) - NICA, 0).
                                          # 기본 0 = 현금 VM과 같음 (CSA 적격담보 금액이 이미 차감률 반영). 상대별 CSA.vm_haircut이 우선
     # 운영위험 자본 (신 표준방법 근사, M28): 첫날 이익 D가 영업지수 BI의 금융 요소에 op_risk_years년 동안 D / op_risk_years씩 들어간다.
     # 추가 운영위험 자본 = BI 한계계수(BIC) x ILM x D / op_risk_years. KVA에 (h - r)로 반영 ("KVA (운영위험)")

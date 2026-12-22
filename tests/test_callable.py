@@ -413,10 +413,10 @@ e2 = sa_ccr_ead(v_e, tr_e, te, fx_e, cs_b, im2, 2.0, vm_haircut=0.04)
 from linefee.regcap import addon_before_mf  # noqa: E402
 add_e = addon_before_mf(tr_e, te, fx_e, 2.0, None) * np.where(2.0 - te > 1e-9, 1.5 * sqrt(cs_b.reg_mpor_days / 250), 0.0)[None, :]
 nica2 = im2 * (1 - cs_b.im_haircut)
-x_e = 0.04 * np.abs(v_e) - nica2
+x_e = 0.04 * np.maximum(v_e, 0.0) - nica2
 mult_e = np.minimum(1.0, 0.05 + 0.95 * np.exp(np.minimum(x_e / np.maximum(1.9 * add_e, 1e-9), 0.0)))
 want_e = 1.4 * (np.maximum(x_e, 0.0) + mult_e * add_e)
-c.ok("sa_ccr_ead 채권 VM+IM (h = 0.04), 행마다 다른 IM: RC = max(h|V| - NICA_p, 0), 승수도 행별 (손계산)",
+c.ok("sa_ccr_ead 채권 VM+IM (h = 0.04), 행마다 다른 IM: RC = max(h max(V, 0) - NICA_p, 0), 승수도 행별 (손계산)",
      np.allclose(e2, want_e, rtol=1e-12, atol=0) and len({tuple(r_) for r_ in e2}) == 3)
 
 # 작은 pricing.run (콜러블 VM+IM 딜러, 경로 200개): Run.im = 경로 평균 IM, MVA = 경로별 합의 평균, 받은 IM = 낸 IM = EAD의 IM

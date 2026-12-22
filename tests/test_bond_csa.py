@@ -39,18 +39,21 @@ def sa_ccr_hand():
     ead = sa_ccr_ead(v, tr, times, fx, bond, np.zeros(3), end, vm_haircut=H)
     want = 1.4 * (H * x + addon)          # 승수 1 (초과담보 h|V| >= 0)
     c.ok("V = +X: EAD = 1.4 (h X + AddOn)", rel(ead[0, 0], want) < 1e-12, f"{ead[0, 0]:.6e} / {want:.6e}")
-    c.ok("V = -X도 RC = h X로 같다 (양방향 채권)", rel(ead[1, 0], want) < 1e-12 and ead[0, 1] == ead[1, 1])
+    c.ok("V = -X: 낸 채권은 질권(소유권 유지)이라 RC 0, 승수 1 → EAD = 1.4 AddOn",
+         rel(ead[1, 0], 1.4 * addon) < 1e-12 and ead[1, 1] == ead[1, 0])
     c.ok("마지막 지급 노드는 RC만 남는다 (add-on 0)", rel(ead[0, 2], 1.4 * H * x) < 1e-12)
-    # 받은 IM: NICA > h|V|면 RC 0, 승수 = 0.05 + 0.95 exp((h|V| - NICA) / (1.9 AddOn))
+    c.ok("V = -X 마지막 지급 노드 EAD 0 (낸 채권 RC 없음)", ead[1, 2] == 0.0)
+    # 받은 IM: NICA > h max(V, 0)면 RC 0, 승수 = 0.05 + 0.95 exp((h max(V, 0) - NICA) / (1.9 AddOn))
     im = np.full(3, 5e9)
     bim = CSA(vm=True, im=True, vm_collateral="bond")
     nica = 5e9 * (1 - bim.im_haircut)
     ead2 = sa_ccr_ead(v, tr, times, fx, bim, im, end, vm_haircut=H)
     mult = 0.05 + 0.95 * np.exp((H * x - nica) / (1.9 * addon))
-    c.ok("NICA > h|V|: RC 0, 승수 = 0.05 + 0.95 exp((h|V| - NICA) / (1.9 AddOn))",
-         rel(ead2[0, 0], 1.4 * mult * addon) < 1e-12 and rel(ead2[1, 0], 1.4 * mult * addon) < 1e-12,
-         f"승수 {mult:.6f}")
-    c.ok("NICA > h|V|: 마지막 노드 EAD 0", ead2[0, 2] == 0.0)
+    mult_n = 0.05 + 0.95 * np.exp(-nica / (1.9 * addon))   # V = -X: 낸 채권은 초과담보 없음
+    c.ok("NICA > h max(V, 0): RC 0, 승수 = 0.05 + 0.95 exp((h max(V, 0) - NICA) / (1.9 AddOn))",
+         rel(ead2[0, 0], 1.4 * mult * addon) < 1e-12 and rel(ead2[1, 0], 1.4 * mult_n * addon) < 1e-12,
+         f"승수 {mult:.6f} / {mult_n:.6f}")
+    c.ok("NICA > h max(V, 0): 마지막 노드 EAD 0", ead2[0, 2] == 0.0)
     # h = 0인 채권 = 현금 (비트 동일)
     for csa_b, csa_c, imr in ((bond, CSA(vm=True), np.zeros(3)), (bim, CSA(vm=True, im=True), im)):
         e_b = sa_ccr_ead(v, tr, times, fx, csa_b, imr, end, vm_haircut=0.0)
@@ -99,7 +102,7 @@ def engine_checks(m):
          == [l.discount for l in d_unsec.client_trade.legs] == ["csa", "csa"])
     c.ok("기본 채권 VM 담보차감률 0", BankParams().bond_vm_haircut == 0.0)
 
-    print("B3 신용: h = 0(기본)이면 현금 VM과 비트 동일, h = 4%면 신용 자본[0] = 1.4 (h|V(0)| + AddOn(0)) x RW x 13%")
+    print("B3 신용: h = 0(기본)이면 현금 VM과 비트 동일, h = 4%면 신용 자본[0] = 1.4 (h max(V(0), 0) + AddOn(0)) x RW x 13%")
     for fba in (True, False):
         pp = replace(p, recognise_fba=fba)
         rb, rc_ = run(d_bond, m, pp), run(d_cash, m, pp)
@@ -111,7 +114,7 @@ def engine_checks(m):
              abs(rb.costs.get("E/L (고객)", 0.0) - rc_.costs.get("E/L (고객)", 0.0)) < 1e-6)
     r4 = run(d_bond, m, replace(p, bond_vm_haircut=H))
     addon0 = FX_SF * 1e8 * m.spot["USD"] * 1.5 * np.sqrt(10 / 250)
-    want = 1.4 * (H * abs(r4.v0_client) + addon0) * 0.30 * p.capital_ratio
+    want = 1.4 * (H * max(r4.v0_client, 0.0) + addon0) * 0.30 * p.capital_ratio
     got = r4.capital["고객 신용"][0]
     c.ok("h = 4%: 채권 고객 신용 자본[0] (승수 1)", rel(got, want) < 1e-9, f"{got:,.0f} / {want:,.0f}, 상대 {rel(got, want):.1e}")
     rc0 = run(d_cash, m, p)
