@@ -58,10 +58,12 @@ def ccs(m, ccy, notional, mat, recv_krw=True, fx_at=None, fgn_rate=0.02):
     fgn_rate: 외화 쿠폰 (기본 2% 고정, 기존 사례와 같음). "market"이면 외화 par 금리(fgn_par_rate, 실제 외화채 쿠폰에 가까움).
     원화 쿠폰은 어느 쪽이든 par로 푼다.
     """
-    d = ("receive", "pay") if recv_krw else ("pay", "receive")
     rate = fgn_par_rate(m, ccy, notional, mat) if fgn_rate == "market" else float(fgn_rate)
-    par = par_client(Trade([Leg("KRW", notional * m.spot_quote[ccy], d[0], rate=0.03),
-                            Leg(ccy, notional, d[1], rate=rate)], float(mat)), m)
+    # par_client는 당행 수취 다리를 푼다. 원화 쿠폰을 풀려고 당행 원화 수취로 만든 뒤, 당행 외화 수취면 방향만 뒤집는다
+    par = par_client(Trade([Leg("KRW", notional * m.spot_quote[ccy], "receive", rate=0.03),
+                            Leg(ccy, notional, "pay", rate=rate)], float(mat)), m)
+    if not recv_krw:
+        par = par.mirrored()
     if fx_at is None:
         return par
     k = next(i for i, l in enumerate(par.legs) if l.ccy == "KRW")

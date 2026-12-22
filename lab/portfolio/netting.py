@@ -11,7 +11,7 @@
 고객 CSA: 무담보, 또는 VM만(IM 없음, 임계치 0. 현금 또는 채권). VM 상계 집합은 계산기(pricing.run)와 같은 식을 집합에:
   E/L = E[max(dV 합, 0)] x PD x LGD, dV 합 = 마진 기간(vm_mpor_days) 동안 집합 가치 변화 ~ N(0, s^2)
         (거래별 금리·환율 민감도를 합한 뒤 분산, engine.mpor_sd와 같은 변동성·상관. M40)
-  SA-CCR: RC = max(h x |V 합|, 0) (채권 VM 담보차감률 h, 현금 VM은 h = 0 → RC 0), MF = 1.5 sqrt(MPOR / 250), 승수는 h|V 합|으로
+  SA-CCR: RC = max(h x max(V 합, 0), 0) (받은 채권만 차감. 낸 채권은 질권이라 RC 없음, 현금 VM은 h = 0 → RC 0), MF = 1.5 sqrt(MPOR / 250), 승수는 h max(V 합, 0)으로
   BA-CVA 유효만기·신용 RW는 무담보와 같다 (계산기: VM이어도 잔존만기)
   채권 VM은 조달이 무담보와 같아 FVA는 여전히 선형(건별 합)
 """
@@ -201,10 +201,10 @@ def netting_ead(st: Setting, names: list) -> tuple[np.ndarray, np.ndarray, np.nd
         notional += d
         weighted_m += d * remaining[None, :]
         v_live += st.values[n] * live[None, :]
-        end_rc = st.h * np.abs(st.values[n]) if st.client.csa.vm else np.maximum(st.values[n], 0.0)
+        end_rc = st.h * np.maximum(st.values[n], 0.0) if st.client.csa.vm else np.maximum(st.values[n], 0.0)
         end_ead += 1.4 * end_rc * at_end[None, :]
     addon = sum(FX_SF * np.abs(en) for en in hedging.values())
-    excess = st.h * np.abs(v_live) if st.client.csa.vm else v_live     # VM: V - C = h|V| (현금 VM h = 0)
+    excess = st.h * np.maximum(v_live, 0.0) if st.client.csa.vm else v_live     # VM: V - C = h max(V, 0) (낸 채권은 질권, 현금 VM h = 0)
     rc = np.maximum(excess, 0.0)
     mult = np.minimum(1.0, 0.05 + 0.95 * np.exp(np.minimum(excess / np.maximum(1.9 * addon, 1e-9), 0.0)))
     ead = np.where(notional > 0, 1.4 * (rc + mult * addon), 0.0)
