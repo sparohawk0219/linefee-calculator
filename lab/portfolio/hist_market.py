@@ -1,7 +1,10 @@
 """과거 체결일 시장 (실험용, lab/portfolio). 블룸버그 과거값(BDH, 읽기 전용)으로 체결일별 시장 파일을 만든다.
 
-    python -m lab.portfolio.hist_market            # 시계열 받기(series.json) + 체결일 시장 파일
-    python -m lab.portfolio.hist_market --offline  # 받아 둔 series.json으로 시장 파일만 다시
+    python -m lab.portfolio.hist_market          # 받아 둔 series.json으로 체결일 시장 파일 다시 (블룸버그 없이, 기본)
+    python -m lab.portfolio.hist_market --fetch  # 체결일마다 앞 7일만 블룸버그에서 받아 series.json에 더한 뒤 시장 파일
+
+- 블룸버그 사용량 절약: 체결일 하나당 요청 하나(티커 전부, 체결일 - 7일 ~ 체결일)만 보낸다. 받기 전에 받을 양
+  (티커 x 체결일 x 8일)을 세어 보이고, MAX_POINTS를 넘으면 --force 없이는 멈춘다. 이미 받은 체결일 구간은 다시 받지 않는다.
 
 - 티커는 계산기 스냅샷(linefee.market.TICKERS)과 같다. 체결일 값 = 그날 이전 마지막 값(5영업일 안).
 - 결과는 local/lab/portfolio/hist/ 에만 쓴다: series.json (티커별 일별 값), snap_YYYY-MM-DD.json (스냅샷 형식).
@@ -26,18 +29,47 @@ TRADE_DATES = ["2022-02-15", "2022-06-15", "2022-10-21", "2023-06-15", "2024-03-
                "2024-12-27", "2025-06-16", "2026-06-15"]
 GROUPS = ("spot", "usd_ois", "jpy_ois", "krw_irs", "krw_ccs", "jpy_basis_bp", "fx_pts_USD", "fx_pts_JPY",
           "vol_USD", "vol_JPY", "vol_USDJPY")
-LOOKBACK_DAYS = 7
+LOOKBACK_DAYS = 7      # 체결일 값 = 체결일 이전 7일 안의 마지막 값. 받는 구간도 이만큼만
+MAX_POINTS = 10_000    # 한 번에 받을 수 있는 최대 양(티커 x 달력일). 넘으면 --force 필요
 
 
-def fetch_series(start: str, end: str) -> dict:
-    from bbg import bdh
-    out = {}
-    tickers = sorted({t for g in GROUPS for t in TICKERS[g].values()})
-    for i, t in enumerate(tickers, 1):
-        rows = bdh(t, "PX_LAST", start.replace("-", ""), end.replace("-", ""))
-        out[t] = {(d.date() if isinstance(d, datetime) else d).isoformat(): float(v) for d, v in rows}
-        print(f"  [{i}/{len(tickers)}] {t}: {len(out[t])}개")
-    return out
+def tickers_all() -> list[str]:
+    return sorted({t for g in GROUPS for t in TICKERS[g].values()})
+
+
+def window(day: str) -> tuple[str, str]:
+    return (date.fromisoformat(day) - timedelta(days=LOOKBACK_DAYS)).isoformat(), day
+
+
+def covered(series: dict, day: str) -> bool:
+    """이 체결일 구간을 이미 받았는지 (series["_windows"]에 기록)."""
+    return list(window(day)) in series.get("_windows", [])
+
+
+def fetch_series(series: dict, days: list[str], force: bool = False) -> dict:
+    """체결일마다 앞 LOOKBACK_DAYS일만 받아 series에 더한다. 이미 받은 구간은 건너뛴다."""
+    tickers = tickers_all()
+    todo = [d for d in days if not covered(series, d)]
+    est = len(tickers) * len(todo) * (LOOKBACK_DAYS + 1)
+    print(f"받을 구간 {len(todo)}개 (이미 받음 {len(days) - len(todo)}개), 티커 {len(tickers)}개, "
+          f"최대 {est:,}개 값 (티커 x 달력일, 영업일만 오므로 실제는 더 적음)")
+    if not todo:
+        return series
+    if est > MAX_POINTS and not force:
+        raise SystemExit(f"받을 양 {est:,} > MAX_POINTS {MAX_POINTS:,}: 체결일을 줄이거나 --force (블룸버그 사용량 주의)")
+    from bbg import bdh_many
+    for day in todo:
+        a, b = window(day)
+        got = bdh_many(tickers, "PX_LAST", a.replace("-", ""), b.replace("-", ""))
+        n = 0
+        for t, rows in got.items():
+            s = series.setdefault(t, {})
+            for d, v in rows:
+                s[(d.date() if isinstance(d, datetime) else d).isoformat()] = float(v)
+                n += 1
+        series.setdefault("_windows", []).append([a, b])
+        print(f"  {a} ~ {b}: {n}개")
+    return series
 
 
 def value_on(series: dict, ticker: str, day: str):
@@ -78,16 +110,18 @@ def build_snap(series: dict, day: str, golden: dict) -> dict:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--offline", action="store_true")
+    ap.add_argument("--fetch", action="store_true", help="블룸버그에서 체결일 앞 7일만 받기")
+    ap.add_argument("--force", action="store_true", help="MAX_POINTS를 넘어도 받기")
+    ap.add_argument("--offline", action="store_true", help="(기본 동작과 같음) 받아 둔 series.json만 쓰기")
     a = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     sp = OUT / "series.json"
-    if a.offline:
-        series = json.loads(sp.read_text(encoding="utf-8"))
-    else:
-        start = (date.fromisoformat(TRADE_DATES[0]) - timedelta(days=14)).isoformat()
-        series = fetch_series(start, TRADE_DATES[-1])
+    series = json.loads(sp.read_text(encoding="utf-8")) if sp.exists() else {}
+    if a.fetch and not a.offline:
+        series = fetch_series(series, TRADE_DATES, a.force)
         sp.write_text(json.dumps(series), encoding="utf-8")
+    elif not series:
+        raise SystemExit(f"{sp} 없음: --fetch로 먼저 받기 (블룸버그, 체결일 {len(TRADE_DATES)}개 x 앞 {LOOKBACK_DAYS}일)")
     golden = json.loads(GOLDEN.read_text(encoding="utf-8"))
     for day in TRADE_DATES:
         snap = build_snap(series, day, golden)

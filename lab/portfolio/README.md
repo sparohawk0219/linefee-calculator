@@ -9,7 +9,8 @@
 python -m lab.portfolio.run_cases              # 사례 전부 (golden 고정 시장, 10,000경로)
 python -m lab.portfolio.run_cases --only 3 4   # 고른 사례만
 python -m lab.portfolio.tests.test_netting     # 계산 검증
-python -m lab.portfolio.hist_market --offline  # 받아 둔 과거 시계열로 체결일 시장 파일 다시 만들기 (블룸버그 없이)
+python -m lab.portfolio.hist_market          # 받아 둔 과거 시계열로 체결일 시장 파일 다시 만들기 (블룸버그 없이, 기본)
+python -m lab.portfolio.hist_market --fetch  # 새 체결일만 블룸버그에서 받기: 체결일마다 앞 7일, 요청 1개, 상한 MAX_POINTS
 python -m lab.portfolio.run_cases --only G1 --dt-floor 0.0104   # 격자 하한 바꿔 민감도
 ```
 

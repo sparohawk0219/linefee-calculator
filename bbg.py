@@ -69,3 +69,23 @@ def bdh(ticker: str, field: str, start: str, end: str) -> list[tuple]:
                     rows.append((point.getElementAsDatetime("date"),
                                  point.getElementAsFloat(field)))
     return rows
+
+
+def bdh_many(tickers: list[str], field: str, start: str, end: str) -> dict[str, list[tuple]]:
+    """{ticker: [(date, value), ...]}. 여러 티커를 요청 하나로 받는다. start/end는 'YYYYMMDD'."""
+    out = {t: [] for t in tickers}
+    with _refdata() as (session, svc):
+        req = svc.createRequest("HistoricalDataRequest")
+        for t in tickers:
+            req.append("securities", t)
+        req.append("fields", field)
+        req.set("startDate", start)
+        req.set("endDate", end)
+        session.sendRequest(req)
+        for msg in _responses(session):
+            sd = msg.getElement("securityData")
+            rows = out.setdefault(sd.getElementAsString("security"), [])
+            for point in sd.getElement("fieldData").values():
+                if point.hasElement(field):
+                    rows.append((point.getElementAsDatetime("date"), point.getElementAsFloat(field)))
+    return out
