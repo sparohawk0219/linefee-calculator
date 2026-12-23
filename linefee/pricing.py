@@ -37,7 +37,7 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 
-from .engine import (accreted_factor, gap_exposure, leg_annuity_krw, leg_value_today, mpor_sd, receivable_df,
+from .engine import (accreted_factor, gap_exposure, leg_annuity_krw, leg_value_today, mpor_sd, nd_scale, receivable_df,
                      remaining_value_ratio, simulate,
                      trade_forward_value, trade_value_paths, trade_value_today)
 from .market import MarketData
@@ -45,7 +45,18 @@ from simm import PARAMS as SIMM_PARAMS
 
 from . import callable as cl
 from .regcap import capital_paths, ccp_im_profile, im_profile, path_im, path_mean, sa_ccr_ead
-from .trade import BankParams, Counterparty, Deal, Trade, collateralised, untradable, vm_haircut
+from .trade import (BankParams, Counterparty, Deal, Trade, collateralised, exponential, price_leg, untradable,
+                    vm_haircut)
+
+
+def fx_unit_pv(tr: Trade, m: MarketData) -> float:
+    """FX 선도 조정 단위(가격 통화 1단위 / 기준 통화 1단위)의 원화 현재가치 = 기준 통화 명목 x 가격 통화 만기 금액 1단위 가치.
+
+    가격 통화 다리: KRW(원/외화), 없으면 USD가 아닌 다리 (USDBRL NDF: 헤알/달러). ND는 고정일~결제일 배수(nd_scale)를 곱한다.
+    """
+    k = price_leg(tr)
+    leg, base = tr.legs[k], tr.legs[1 - k]
+    return base.notional * float(m.disc_for(leg).df(m.end_time(tr)) * m.spot[leg.ccy] * nd_scale(leg, tr, m)[-1])
 
 
 def market_hedge(client_trade: Trade, m: MarketData, dealer: Counterparty | None = None,
@@ -56,14 +67,15 @@ def market_hedge(client_trade: Trade, m: MarketData, dealer: Counterparty | None
 
     통화스왑: 미러 거래의 은행 지급 다리 금리(변동이면 스프레드)를 바꿔 가치 0으로 맞춘다.
     IRS·OIS (CCP 헤지): 미러 거래의 고정금리 다리 금리를 바꿔 가치 0으로 맞춘다.
-    FX 선도: 미러 거래의 KRW 다리 금액(= 선도환율)을 바꿔 가치 0으로 맞춘다. KRW 다리가 없으면 지급 다리.
+    FX 선도: 미러 거래의 가격 통화 다리(KRW, 없으면 USD가 아닌 다리) 금액(= 선도환율)을 바꿔 가치 0으로 맞춘다.
+    BUS/252(지수 복리) 다리는 금리에 비선형이라 뉴턴 반복으로 맞춘다.
     콜러블(M31): 미러(예금은 같은 쿠폰의 콜러블 스왑)의 고정·제로 금리를 콜 반영 가치 0으로 맞춘다 (callable.par_hedge).
     """
     if client_trade.call is not None:
         return cl.par_hedge(client_trade, m, p or BankParams(), dealer)
     hedge = collateralised(client_trade.mirrored(), dealer)
     if client_trade.product == "FXFWD":
-        idx = next((i for i, l in enumerate(hedge.legs) if l.ccy == "KRW"), hedge.leg("pay"))
+        idx = price_leg(hedge)
         leg = hedge.legs[idx]
         v_leg = leg_value_today(leg, hedge, m)
         v_other = trade_value_today(hedge, m) - v_leg
@@ -76,7 +88,14 @@ def market_hedge(client_trade: Trade, m: MarketData, dealer: Counterparty | None
         idx = hedge.leg("pay")
     leg = hedge.legs[idx]
     v0 = trade_value_today(hedge, m)
-    return hedge.bumped(idx, -v0 / (leg.sign * leg_annuity_krw(leg, hedge, m)))
+    out = hedge.bumped(idx, -v0 / (leg.sign * leg_annuity_krw(leg, hedge, m)))
+    if exponential(leg):
+        for _ in range(20):
+            v, lg = trade_value_today(out, m), out.legs[idx]
+            if abs(v) < 1e-3:   # 원
+                break
+            out = out.bumped(idx, -v / (lg.sign * leg_annuity_krw(lg, out, m)))
+    return out
 
 
 def par_client(client_trade: Trade, m: MarketData) -> Trade:
@@ -106,9 +125,7 @@ def market_gap(client_trade: Trade, m: MarketData, p: BankParams | None = None) 
         leg = client_trade.legs[idx]
         return v0 / leg_annuity_krw(leg, client_trade, m)
     if client_trade.product == "FXFWD":
-        fx_leg = next(l for l in client_trade.legs if l.ccy != "KRW")
-        k = next(l for l in client_trade.legs if l.ccy == "KRW")
-        return v0 / (fx_leg.notional * float(m.disc_for(k).df(m.end_time(client_trade))))
+        return v0 / fx_unit_pv(client_trade, m)
     leg = client_trade.legs[client_trade.leg("receive")]
     return v0 / leg_annuity_krw(leg, client_trade, m)
 
@@ -340,7 +357,7 @@ def run(deal: Deal, m: MarketData, p: BankParams) -> Run:
     for cp in (deal.client, deal.dealer):
         if (why := untradable(cp)) is not None:
             raise UntradableError(why)
-    ccys = deal.client_trade.currencies | deal.hedge_trade.currencies
+    ccys = set(deal.client_trade.calendar_ccys) | set(deal.hedge_trade.calendar_ccys)   # ND는 USD 포함 (M42)
     ends = {id(tr): m.end_time(tr) for tr in (deal.client_trade, deal.hedge_trade)}
     horizon = max(ends.values())
     # 같은 통화 IRS·OIS 거래(고객·헤지 모두)면 KRW 금리 변동성을 KRW IRS 10년물 추정치로 (engine.factor_setup local)
@@ -561,9 +578,7 @@ def fee_unit_pv(deal: Deal, m: MarketData, p: BankParams | None = None) -> float
     if deal.hedge_trade.call is not None:
         return cl.unit_value(deal.client_trade, side, m, p or BankParams(), hedge=deal.hedge_trade)
     if tr.product == "FXFWD":
-        fx_leg = next(l for l in tr.legs if l.ccy != "KRW")
-        k = next(l for l in tr.legs if l.ccy == "KRW")
-        return fx_leg.notional * float(m.disc_for(k).df(m.end_time(tr)))
+        return fx_unit_pv(tr, m)
     return leg_annuity_krw(tr.legs[idx], tr, m)
 
 

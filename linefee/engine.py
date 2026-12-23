@@ -7,7 +7,9 @@
           → 경로 평균 할인계수 = 오늘의 선도 할인계수
     환율: X_c(t) = F_c(t) x exp(W_c(t) - V_c(t)/2), F_c = 선도, V_c(t) = max_{s<=t} (만기 s 내재변동성)^2 x s
           (총분산이 줄어드는 구간은 증분 0. 증분과 드리프트가 같은 V를 써 E[X] = F)
-상관: 과거 5년 주간 추정. 단 USDKRW-JPYKRW 상관은 USDJPY 내재변동성에서 역산한 값.
+상관: 과거 5년 주간 추정. 단 USDKRW-JPYKRW·USDKRW-BRLKRW 상관은 USDJPY·USDBRL 내재변동성에서 역산한 값.
+ND 거래(M42): USD가 아닌 다리 현금흐름 x 고정일 환율을 결제일에 USD로 준다. 가치는 인도 거래의 현금흐름에
+      [D_USD(결제)/D_USD(고정)] / [D_c(결제)/D_c(고정)]를 곱한 것 (고정일~결제일 2영업일 할인 차이, 오늘 커브로 고정).
       바꾼 행렬이 양정치가 아니면 고유값을 잘라 가장 가까운 상관행렬로 고친다.
 외화 금리 요인에는 quanto 드리프트를 넣는다: x_c(t)에서 Cov(W_c(t), x_c(t))를 뺀다(이산 격자에서 정확히).
       그래야 원화로 본 외화 현금흐름의 경로 평균 E[X_c(t) P_c(t,T)]이 오늘 커브의 선도가치와 같다.
@@ -19,8 +21,11 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
+from . import curves as cv
 from .market import MarketData
-from .trade import BankParams, Leg, Trade, fixed_amounts
+from .trade import ND_SETTLE, BankParams, Leg, Trade, fixed_amounts, period_growth, price_leg, rate_derivative
+
+CCY_ORDER = ("USD", "KRW", "JPY", "BRL")   # 요인 순서 (기존 통화 순서를 유지하고 새 통화는 뒤에 붙인다)
 
 
 @dataclass
@@ -80,17 +85,21 @@ def factor_setup(m: MarketData, ccys: set, maturity: float, p: BankParams,
     local=True (CCP 청산 원화 IRS 등): KRW 금리 변동성을 KRW IRS 10년물 추정치(r_KRW_irs)로 쓴다.
     kappa에 따른 요인 sigma 조정(hw_sigma_scale)은 simulate에서 한다.
     """
-    labels = [f"r_{c}" for c in ("USD", "KRW", "JPY") if c in ccys or c == "KRW"]
-    labels += [f"fx_{c}" for c in ("USD", "JPY") if c in ccys]
+    labels = [f"r_{c}" for c in CCY_ORDER if c in ccys or c == "KRW"]
+    labels += [f"fx_{c}" for c in CCY_ORDER if c in ccys and c != "KRW"]
     h = m.hist
     idx = {l: i for i, l in enumerate(h["labels"])}
+    missing = [l for l in labels if l not in idx]
+    if missing:
+        raise ValueError(f"스냅샷 과거 추정(hist)에 {', '.join(missing)} 요인이 없다 (BRL은 M41 자료를 넣은 스냅샷 필요)")
     full = np.array(h["corr"])
     corr = np.array([[full[idx[a], idx[b]] for b in labels] for a in labels])
-    if "fx_USD" in labels and "fx_JPY" in labels:
-        rho = m.implied_fx_corr(min(maturity, 10.0))
-        if rho is not None:
-            i, j = labels.index("fx_USD"), labels.index("fx_JPY")
-            corr[i, j] = corr[j, i] = rho
+    for c in ("JPY", "BRL"):   # USDKRW-cKRW 상관은 USDc 내재변동성으로 역산 (M20·M41)
+        if "fx_USD" in labels and f"fx_{c}" in labels:
+            rho = m.implied_fx_corr(min(maturity, 10.0), c)
+            if rho is not None:
+                i, j = labels.index("fx_USD"), labels.index(f"fx_{c}")
+                corr[i, j] = corr[j, i] = rho
     sigma = {l[2:]: h["sigma"].get(f"{l}_irs" if local else l, h["sigma"][l]) * p.rate_vol_scale
              for l in labels if l.startswith("r_")}
     return labels, sigma, _nearest_corr(corr)
@@ -183,8 +192,22 @@ def _b(tau: np.ndarray, kappa: float) -> np.ndarray:
 LIVE_EPS = 1e-9   # 지급일 = t인 현금흐름은 아직 남은 것으로 본다
 
 
+def nd_scale(leg: Leg, trade: Trade, m: MarketData) -> np.ndarray:
+    """ND 다리 현금흐름 배수 (지급일별). 인도 거래(또는 USD 다리)는 1.
+
+    고정일 t_f에 금액 x 환율로 USD 금액이 정해지고 결제일 t_p에 USD로 준다. 오늘 가치 = 금액 x F_c(t_f) x D_USD(t_p) (원화 기준
+    선도로 환산) = 인도 가치 x [D_USD(t_p)/D_USD(t_f)] / [D_c(t_p)/D_c(t_f)]. 할인 커브는 다리의 담보 방식(disc_for)을 따른다.
+    """
+    sc = m.schedule(trade, leg)
+    if not trade.nd or leg.ccy == ND_SETTLE:
+        return np.ones_like(sc.pay)
+    fix = cv.fixing_times(m.as_of, trade.product, trade.calendar_ccys, int(round(trade.maturity * 12)), leg.freq, leg.ccy)
+    dc, du = m.disc_for(leg), m.disc_for(replace(leg, ccy=ND_SETTLE))
+    return (du.df(sc.pay) / du.df(fix)) / (dc.df(sc.pay) / dc.df(fix))
+
+
 def leg_amounts_today(leg: Leg, trade: Trade, m: MarketData) -> tuple[np.ndarray, np.ndarray]:
-    """(지급 시점, 금액) 오늘 커브 기준. 변동 다리는 오늘의 선도로 추정. 만기 원금 포함(설정 시)."""
+    """(지급 시점, 금액) 오늘 커브 기준. 변동 다리는 오늘의 선도로 추정. 만기 원금 포함(설정 시). ND는 nd_scale 반영."""
     sc = m.schedule(trade, leg)
     if leg.kind != "float":
         amt = fixed_amounts(leg, sc.accr)
@@ -194,7 +217,7 @@ def leg_amounts_today(leg: Leg, trade: Trade, m: MarketData) -> tuple[np.ndarray
     amt = np.array(amt, dtype=float)
     if leg.final_exchange:
         amt[-1] += leg.notional
-    return sc.pay, amt
+    return sc.pay, amt * nd_scale(leg, trade, m)
 
 
 def leg_value_paths(leg: Leg, trade: Trade, m: MarketData, s: Scenario,
@@ -209,6 +232,7 @@ def leg_value_paths(leg: Leg, trade: Trade, m: MarketData, s: Scenario,
     sc = m.schedule(trade, leg)
     pay, start, accr = sc.pay, sc.start, sc.accr
     fixed_all = fixed_amounts(leg, accr) if leg.kind != "float" else None
+    nds = nd_scale(leg, trade, m)
     k = s.kappa[leg.ccy]
     out = np.zeros((s.x[leg.ccy].shape[0], len(s.times)))
     for i, t in enumerate(s.times):
@@ -232,7 +256,7 @@ def leg_value_paths(leg: Leg, trade: Trade, m: MarketData, s: Scenario,
             amt = leg.notional * (simple + leg.rate * ac_i[None, :])
         if include_principal and leg.final_exchange:
             amt[:, -1] += leg.notional
-        out[:, i] = (amt * dfs).sum(axis=1)
+        out[:, i] = (amt * nds[live] * dfs).sum(axis=1)
     return leg.sign * out * s.fx[leg.ccy]
 
 
@@ -339,10 +363,10 @@ def remaining_value_ratio(leg: Leg, trade: Trade, m: MarketData, times: np.ndarr
     라인피 현금흐름(통화스왑·IRS: 조정 다리 쿠폰의 금리 1단위분, FX 선도: 만기 KRW 금액)의
     원화 선도가치 / 오늘 가치. 수수료가 쿠폰으로 들어오며 줄고, 남은 부분에는 이자가 붙는다.
     """
-    if trade.product == "FXFWD":
-        k = next(l for l in trade.legs if l.ccy == "KRW")
+    if trade.product == "FXFWD":   # 가격 통화 다리 (KRW, 없으면 USD가 아닌 다리)
+        k = trade.legs[price_leg(trade)]
         pay = m.schedule(trade, k).pay[-1:]
-        amt, ccy, disc = np.ones(1), "KRW", m.disc_for(k)
+        amt, ccy, disc = np.ones(1), k.ccy, m.disc_for(k)
     else:
         sc = m.schedule(trade, leg)
         pay, amt, ccy, disc = sc.pay, sc.accr, leg.ccy, m.disc_for(leg)
@@ -360,7 +384,7 @@ def receivable_df(leg: Leg, trade: Trade, m: MarketData, times: np.ndarray) -> n
     KRW 담보 외화 다리면 CD 커브가 된다. FX 선도는 KRW 다리.
     """
     if trade.product == "FXFWD":
-        leg = next(l for l in trade.legs if l.ccy == "KRW")
+        leg = trade.legs[price_leg(trade)]
     d = m.disc_for(leg).df(times)
     if leg.ccy == "KRW":
         return d
@@ -376,7 +400,7 @@ def accreted_factor(trade: Trade, m: MarketData, times: np.ndarray, average: boo
         return np.ones_like(times)
     sc = m.schedule(trade, zl)
     knots = np.concatenate([[sc.start[0]], sc.pay])
-    f = np.concatenate([[1.0], np.cumprod(1 + zl.rate * np.asarray(sc.accr, dtype=float))])
+    f = np.concatenate([[1.0], np.cumprod(period_growth(zl, sc.accr))])
     if not average:
         return np.interp(times, knots, f)
     cum = np.concatenate([[0.0], np.cumsum(np.diff(knots) * (f[:-1] + f[1:]) / 2)])
@@ -391,9 +415,6 @@ def accreted_factor(trade: Trade, m: MarketData, times: np.ndarray, average: boo
 
 def leg_annuity_krw(leg: Leg, trade: Trade, m: MarketData) -> float:
     """다리 금리 1(=100%)당 현재가치, 원화. 수수료 bp 환산에 쓴다."""
-    sc = m.schedule(trade, leg)
-    if leg.kind == "zero":   # d/dr [N x (prod(1 + r a) - 1)] x DF(만기)
-        acc = np.asarray(sc.accr, dtype=float)
-        d = leg.notional * np.prod(1 + leg.rate * acc) * np.sum(acc / (1 + leg.rate * acc))
-        return float(d * m.disc_for(leg).df(sc.pay[-1]) * m.spot[leg.ccy])
-    return float(leg.notional * (sc.accr * m.disc_for(leg).df(sc.pay)).sum() * m.spot[leg.ccy])
+    sc = m.schedule(trade, leg)   # d(지급액)/dr x DF (제로: 만기 한 번, BUS/252: 지수 복리 미분. trade.rate_derivative)
+    d = rate_derivative(leg, sc.accr) * nd_scale(leg, trade, m)
+    return float((d * m.disc_for(leg).df(sc.pay)).sum() * m.spot[leg.ccy])

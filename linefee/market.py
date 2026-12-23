@@ -1,4 +1,4 @@
-"""라인피 계산기 시장 데이터 (KRW·USD·JPY).
+"""라인피 계산기 시장 데이터 (KRW·USD·JPY, 선택: BRL).
 
     python -m linefee.market        # 블룸버그 현재값 + 과거 5년 주간 변동성·상관 받기
 
@@ -8,11 +8,16 @@
     KRW CD (원화 IRS, KRW 담보 단일 커브) CD 91일 + IRS 6개월~30년               KWCDC Index, KWSWO{F,I,1,1F,n}
     KRW (USD 담보 할인)                   USDKRW 스왑포인트 1주~12개월 + CCS 2~30년  KRW{1W,1M,...,12M}, KRWNSQ{n}
     JPY (USD 담보 할인)                   USDJPY 스왑포인트 1주~12개월 + TONA/SOFR 베이시스 2~30년  JPY{...}, JYBSS{n}Y
+    BRL (USD 담보 할인, 선택, M41)        USDBRL NDF 포인트 1주~10년                BCN{...}
 환율: KRW 기준 1단위당 원화. JPYKRW는 블룸버그 JPYKRW 호가 그대로 (DECISIONS M20, 없으면 USDKRW/USDJPY 교차로 대신하고 안내).
       현물 호가는 현물 결제일(T+2) 기준이고, 엔진은 이를 평가일 기준으로 바꾼
       값(spot = 호가 x DF_KRW(결제일) / DF_통화(결제일))을 쓴다. 선도 = spot x DF_통화(t) / DF_KRW(t)
-변동성: USDKRW·JPYKRW ATM 내재변동성 만기 구조, USDJPY는 두 환율 간 내재 상관 계산용
-과거 추정: 금리 10년 주간 변화(정규), 환율 로그 주간 변화. 5년, 금요일 기준 (금요일이 휴일이면 그 주의 마지막 값)
+      BRLKRW = USDKRW / USDBRL (교차, M41).
+변동성: USDKRW·JPYKRW ATM 내재변동성 만기 구조, USDJPY는 두 환율 간 내재 상관 계산용.
+        BRLKRW는 호가가 없어 USDKRW·USDBRL 내재변동성과 과거 상관으로 만든다 (M41)
+과거 추정: 금리 10년 주간 변화(정규), 환율 로그 주간 변화. 5년, 금요일 기준 (금요일이 휴일이면 그 주의 마지막 값).
+        블룸버그에서 주간(금요일)으로 받고, 받은 값은 hist_weekly_snapshot.json에 쌓아 다음에는 빠진 주만 받는다
+        (받기 전에 양을 세고 MAX_POINTS를 넘으면 멈춘다)
 """
 import json
 import os
@@ -33,7 +38,9 @@ from .curves import Curve
 # 스냅샷 폴더. LINEFEE_SNAPSHOT_DIR이 있으면 그 폴더(golden_check가 고정 스냅샷으로 계산할 때), 없으면 이 패키지 폴더
 SNAPSHOT_DIR = Path(os.environ["LINEFEE_SNAPSHOT_DIR"]) if os.environ.get("LINEFEE_SNAPSHOT_DIR") else Path(__file__).parent
 SNAPSHOT = SNAPSHOT_DIR / "market_snapshot.json"
-CURRENCIES = ("KRW", "USD", "JPY")
+CURRENCIES = ("KRW", "USD", "JPY")   # 필수 통화 (스냅샷 기준일 영업일 검사도 이 통화들)
+OPTIONAL_CCYS = ("BRL",)             # 선택 통화: 스냅샷에 자료가 있을 때만 쓴다 (M41)
+FX_TENORS_BRL = ["1W", "1M", "2M", "3M", "6M", "9M", "12M", "2Y", "3Y", "4Y", "5Y", "7Y", "10Y"]
 YEARS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 20, 25, 30]
 SHORT_OIS = {"1W": "1Z", "1M": "A", "2M": "B", "3M": "C", "6M": "F", "9M": "I", "18M": "1F"}
 FX_TENORS = ["1W", "1M", "2M", "3M", "6M", "9M", "12M"]
@@ -58,7 +65,11 @@ TICKERS = {
     "vol_USD": {n: f"USDKRWV{n}Y Curncy" for n in VOL_TENORS},
     "vol_JPY": {n: f"JPYKRWV{n}Y Curncy" for n in VOL_TENORS},
     "vol_USDJPY": {n: f"USDJPYV{n}Y Curncy" for n in VOL_TENORS},
+    # BRL (선택, M41): 인도 불가라 오프쇼어 NDF가 커브. 2026-12-23 티커 확인 (local/data/bbg_probe)
+    "fx_pts_BRL": {k: f"BCN{k} Curncy" for k in FX_TENORS_BRL},
+    "vol_USDBRL": {n: f"USDBRLV{n}Y Curncy" for n in VOL_TENORS},
 }
+TICKERS["spot"]["USDBRL"] = "USDBRL Curncy"
 # 스왑션 ATM 정규 변동성 (bp, 콜러블 M32). 커브 스냅샷과 따로 swaption_snapshot.json에 둔다 (기존 거래 값은 바뀌지 않음)
 SWPT_SNAPSHOT = SNAPSHOT_DIR / "swaption_snapshot.json"
 
@@ -96,7 +107,7 @@ def expiry_years(label: str) -> float:
     return int(label[:-1]) / 12 if label.endswith("M") else float(label[:-1])
 
 
-FX_POINT_SCALE = {"USD": 1.0, "JPY": 100.0}   # 블룸버그 FWD_SCALE: KRW 0자리, JPY 2자리
+FX_POINT_SCALE = {"USD": 1.0, "JPY": 100.0, "BRL": 1e4}   # 블룸버그 FWD_SCALE: KRW 0자리, JPY 2자리, BRL NDF 4자리
 
 HIST_TENOR = 10
 HIST_TICKERS = {
@@ -107,9 +118,11 @@ HIST_TICKERS = {
     "fx_USD": "USDKRW Curncy",
     "fx_JPY": "JPYKRW Curncy",
     "r_KRW_irs": f"KWSWO{HIST_TENOR} Curncy",   # 변동성만 (원화 IRS 거래의 KRW 요인)
+    "r_BRL": f"BCNI{HIST_TENOR}Y Curncy",       # USDBRL NDF 내재수익률 (BD/252, %). 커브와 같은 시장 (M41)
+    "fx_USDBRL": "USDBRL Curncy",              # fx_BRL = log USDKRW - log USDBRL
 }
-# 시뮬레이션 요인 이름: 금리 r_{통화}, 환율 fx_{통화} (KRW 대비)
-FACTORS = ["r_USD", "r_KRW", "r_JPY", "fx_USD", "fx_JPY"]
+# 시뮬레이션 요인 이름: 금리 r_{통화}, 환율 fx_{통화} (KRW 대비). 새 통화는 뒤에 붙인다 (기존 상관 행렬 위치 유지)
+FACTORS = ["r_USD", "r_KRW", "r_JPY", "fx_USD", "fx_JPY", "r_BRL", "fx_BRL"]
 
 # 금리 평균회귀 kappa 추정용 다만기 과거 금리 (DECISIONS M26, Run C L-078). 기존 커브 티커를 재사용한다.
 # 요인별로 sigma와 같은 상품: r_USD SOFR OIS, r_KRW KRW CCS(USD 담보), r_JPY TONA OIS + 베이시스, r_KRW_irs KRW IRS(CD)
@@ -119,6 +132,7 @@ KAPPA_TICKERS = {
     "KRW": {n: [f"KRWNSQ{n} Curncy"] for n in KAPPA_TENORS},
     "JPY": {n: [f"JYSO{n} Curncy", f"JYBSS{n}Y Curncy"] for n in KAPPA_TENORS},   # OIS(%) + 베이시스(bp)
     "KRW_irs": {n: [f"KWSWO{n} Curncy"] for n in KAPPA_TENORS},
+    "BRL": {n: [f"BCNI{n}Y Curncy"] for n in (2, 5, 10)},   # NDF 내재수익률은 10년까지
 }
 KAPPA_BOUNDS = (-0.10, 0.50)   # 추정 범위 (연). 음수는 M14 허용 범위
 
@@ -223,6 +237,63 @@ def weekly_last(s: dict, fridays: list) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
+# 주간 시계열 캐시 (블룸버그에서 받은 값을 쌓아 두고 빠진 주만 받는다)
+# ---------------------------------------------------------------------------
+HIST_CACHE = SNAPSHOT_DIR / "hist_weekly_snapshot.json"   # {티커: {"from": 요청 시작, "to": 요청 끝, "v": {날짜: 값}}}
+MAX_POINTS = 10_000   # 한 번에 받을 최대 양 (티커 x 주). 넘으면 force=True 필요 (2026-12 Desktop API 차단 재발 방지)
+
+
+def last_friday(d: date) -> date:
+    return d - timedelta(days=(d.weekday() - 4) % 7)
+
+
+def weekly_plan(cache: dict, tickers, start: date, end: date) -> dict:
+    """{(시작, 끝): [티커]} 받아야 할 구간. 캐시에 요청 기록(from~to)이 있으면 그 밖의 앞·뒤 구간만."""
+    todo = {}
+    for t in tickers:
+        c = cache.get(t)
+        if not c:
+            todo.setdefault((start, end), []).append(t)
+            continue
+        a, b = date.fromisoformat(c["from"]), date.fromisoformat(c["to"])
+        if start < a:
+            todo.setdefault((start, a - timedelta(days=7)), []).append(t)
+        if b < end:
+            todo.setdefault((b + timedelta(days=7), end), []).append(t)
+    return todo
+
+
+def plan_points(todo: dict) -> int:
+    return sum(len(ts) * ((b - a).days // 7 + 1) for (a, b), ts in todo.items())
+
+
+def weekly_series(tickers, start: date, end: date, force: bool = False, path: Path | None = None) -> dict:
+    """{티커: {금요일: 값}} start~end (end는 금요일로 맞춘다). 캐시에 없는 구간만 블룸버그 주간 조회로 받는다 (구간마다 요청 1개)."""
+    path = path or HIST_CACHE
+    end = last_friday(end)
+    cache = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    todo = weekly_plan(cache, tickers, start, end)
+    n = plan_points(todo)
+    print(f"과거 주간 시계열: 티커 {len(set(tickers))}개, 받을 구간 {len(todo)}개, 약 {n:,}개 (상한 {MAX_POINTS:,})")
+    if n > MAX_POINTS and not force:
+        raise SystemExit(f"받을 양 {n:,}개가 상한 {MAX_POINTS:,}개를 넘는다. 구간·티커를 줄이거나 force=True")
+    if todo:
+        from bbg import WEEKLY, bdh_many
+        for (a, b), ts in todo.items():
+            got = bdh_many(ts, "PX_LAST", a.strftime("%Y%m%d"), b.strftime("%Y%m%d"), WEEKLY)
+            for t in ts:
+                c = cache.setdefault(t, {"from": a.isoformat(), "to": b.isoformat(), "v": {}})
+                c["v"].update({_day(d).isoformat(): v for d, v in got.get(t, [])})
+                c["from"], c["to"] = min(c["from"], a.isoformat()), max(c["to"], b.isoformat())
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, path)   # 요청마다 저장: 중간에 실패해도 받은 값은 남는다
+    lo, hi = start.isoformat(), end.isoformat()
+    return {t: {date.fromisoformat(d): v for d, v in cache.get(t, {}).get("v", {}).items() if lo <= d <= hi}
+            for t in tickers}
+
+
+# ---------------------------------------------------------------------------
 # 블룸버그
 # ---------------------------------------------------------------------------
 def _day(d) -> date:
@@ -230,13 +301,14 @@ def _day(d) -> date:
     return d.date() if hasattr(d, "date") and callable(d.date) else d
 
 
-def fetch(years: int = 5, path: Path = SNAPSHOT) -> dict:
+def fetch(years: int = 5, path: Path = SNAPSHOT, force: bool = False) -> dict:
     """현재값과 과거 추정치를 받아 스냅샷으로 저장한다. 값이 없는 테너는 빠진다.
 
     필수 호가(OPTIONAL_GROUPS 밖)가 하나라도 없으면 ValueError로 멈추고 기존 파일을 덮어쓰지 않는다.
+    과거 시계열은 weekly_series(주간, 캐시 재사용, 상한 MAX_POINTS)로 받는다.
     """
     _no_pinned_write()
-    from bbg import bdh, bdp
+    from bbg import bdp
 
     tickers = [t for group in TICKERS.values() for t in group.values()]
     raw = bdp(tickers, ["PX_LAST"])
@@ -253,10 +325,11 @@ def fetch(years: int = 5, path: Path = SNAPSHOT) -> dict:
             else:
                 snap["missing"].append(t)
 
-    end = date.today()
+    end = last_friday(date.today())
     start = years_ago(end, years)
-    series = {k: {_day(d): v for d, v in bdh(t, "PX_LAST", start.strftime("%Y%m%d"), end.strftime("%Y%m%d"))}
-              for k, t in HIST_TICKERS.items()}
+    ktick = sorted({t for g in KAPPA_TICKERS.values() for ts in g.values() for t in ts})
+    weekly = weekly_series(sorted(set(HIST_TICKERS.values()) | set(ktick)), start, end, force=force)
+    series = {k: weekly[t] for k, t in HIST_TICKERS.items()}
     fridays = friday_grid(list(series.values()))   # 모든 금요일, 휴일이면 그 주 마지막 값 (L-028)
 
     def col(k):
@@ -268,6 +341,8 @@ def fetch(years: int = 5, path: Path = SNAPSHOT) -> dict:
         (col("r_JPY_ois") + col("r_JPY_basis_bp") / 100) / 100,
         np.log(col("fx_USD")),
         np.log(col("fx_JPY")),
+        col("r_BRL") / 100,
+        np.log(col("fx_USD")) - np.log(col("fx_USDBRL")),
     ])
     x = np.diff(levels, axis=1)
     vol = x.std(axis=1, ddof=1) * np.sqrt(52)
@@ -278,15 +353,14 @@ def fetch(years: int = 5, path: Path = SNAPSHOT) -> dict:
         "labels": FACTORS,
         "sigma": dict(zip(FACTORS, map(float, vol))) | {"r_KRW_irs": irs_vol},  # 금리: 연 정규(소수), 환율: 로그
         "corr": np.corrcoef(x).round(6).tolist(),
+        # USDKRW-USDBRL 로그 수익률 상관: BRLKRW 변동성 합성용 (M41)
+        "fx_cross_corr": {"BRL": float(np.corrcoef(np.diff(np.log(col("fx_USD"))),
+                                                   np.diff(np.log(col("fx_USDBRL"))))[0, 1])},
     }
     # 금리 평균회귀 kappa (M26): 요인별 2·5·10·20·30년 금리의 주간 변동성 비율로 추정. 못 받은 만기가 있으면 그 요인은 건너뛴다
     kappa, kvols = {}, {}
     for f, group in KAPPA_TICKERS.items():
-        try:
-            raw_k = {n: [{_day(d): x for d, x in bdh(t, "PX_LAST", start.strftime("%Y%m%d"), end.strftime("%Y%m%d"))}
-                         for t in ts] for n, ts in group.items()}
-        except Exception:
-            continue
+        raw_k = {n: [weekly[t] for t in ts] for n, ts in group.items()}
         if any(not one for v in raw_k.values() for one in v):
             continue
         kfri = friday_grid([one for v in raw_k.values() for one in v])
@@ -487,6 +561,7 @@ class MarketData:
     local: dict                # 통화 -> Curve (자국 통화 담보 할인: CCP 청산 IRS·OIS)
     fx_vol: dict               # 통화 -> {만기(년): ATM 내재변동성(소수)}, KRW 대비
     usdjpy_vol: dict = field(default_factory=dict)
+    cross_vol: dict = field(default_factory=dict)   # 통화 -> {만기: USD/통화 ATM 내재변동성} (JPY 외 교차 상관 역산용, 예: BRL)
     hist: dict = field(default_factory=dict)   # labels, sigma, corr, window
     source: str = ""
     quotes: dict = field(default_factory=dict, repr=False)   # 부트스트랩에 쓴 호가 (검증·표시용)
@@ -537,22 +612,25 @@ class MarketData:
         k = sorted(v)
         return float(np.interp(t, k, [v[i] for i in k]))
 
-    def implied_fx_corr(self, t: float) -> float | None:
-        """USDKRW·JPYKRW 로그 수익률 상관 (USDJPY 변동성으로 역산). 자료가 없으면 None.
+    def implied_fx_corr(self, t: float, ccy: str = "JPY") -> float | None:
+        """USDKRW·cKRW 로그 수익률 상관 (USDc 변동성으로 역산, c = JPY·BRL). 자료가 없으면 None.
 
-        log USDJPY = log USDKRW - log JPYKRW 이므로
-        rho = (s_USD^2 + s_JPY^2 - s_USDJPY^2) / (2 s_USD s_JPY)
+        log USDc = log USDKRW - log cKRW 이므로
+        rho = (s_USD^2 + s_c^2 - s_USDc^2) / (2 s_USD s_c)
         """
-        if not self.usdjpy_vol or "USD" not in self.fx_vol or "JPY" not in self.fx_vol:
+        cross = self.usdjpy_vol if ccy == "JPY" else self.cross_vol.get(ccy, {})
+        if not cross or "USD" not in self.fx_vol or ccy not in self.fx_vol:
             return None
-        k = sorted(self.usdjpy_vol)
-        s_uj = float(np.interp(t, k, [self.usdjpy_vol[i] for i in k]))
-        s_u, s_j = self.term_vol("USD", t), self.term_vol("JPY", t)
+        k = sorted(cross)
+        s_uj = float(np.interp(t, k, [cross[i] for i in k]))
+        s_u, s_j = self.term_vol("USD", t), self.term_vol(ccy, t)
         return float(np.clip((s_u**2 + s_j**2 - s_uj**2) / (2 * s_u * s_j), -0.99, 0.99))
 
 
-OPTIONAL_GROUPS = ("fx_pts_USD", "fx_pts_JPY")   # 1년 미만 스왑포인트: 없으면 short_end=False 로 읽는다
-OPTIONAL_KEYS = {("spot", "JPY")}   # JPYKRW 호가: 없으면 USDKRW/USDJPY 교차 환율로 대신하고 MarketData.notes로 안내 (M20)
+OPTIONAL_GROUPS = ("fx_pts_USD", "fx_pts_JPY",   # 1년 미만 스왑포인트: 없으면 short_end=False 로 읽는다
+                   "fx_pts_BRL", "vol_USDBRL")    # BRL(선택, M41): 없으면 BRL 거래만 못 한다
+OPTIONAL_KEYS = {("spot", "JPY"),   # JPYKRW 호가: 없으면 USDKRW/USDJPY 교차 환율로 대신하고 MarketData.notes로 안내 (M20)
+                 ("spot", "USDBRL")}
 
 
 RATE_GROUPS = ("usd_ois", "jpy_ois", "krw_irs", "krw_ccs")   # 호가 단위: % (4.37 = 4.37%)
@@ -645,25 +723,55 @@ def load(path: Path = SNAPSHOT) -> MarketData:
         jpykrw = usdkrw / usdjpy
         notes.append(f"JPYKRW 호가가 스냅샷에 없어 USDKRW/USDJPY 교차 환율({jpykrw:,.4f})로 대신합니다.")
     quote = {"KRW": 1.0, "USD": usdkrw, "JPY": jpykrw}
+    spot = {"KRW": 1.0, "USD": _today_spot(usdkrw, "USD", krw, usd, snap["as_of"]),
+            "JPY": _today_spot(quote["JPY"], "JPY", krw, jpy, snap["as_of"])}
+    disc = {"KRW": krw, "USD": usd, "JPY": jpy}
+    fx_vol = {c: {k: v / 100 for k, v in _by_int(snap[f"vol_{c}"]).items()} for c in ("USD", "JPY")}
+    cross_vol = {}
+    brl = _load_brl(snap, today, usd_h, fx_vol["USD"], notes)
+    if brl is not None:
+        curve, usdbrl, vol_ub, vol_bk = brl
+        quote["BRL"] = usdkrw / usdbrl
+        spot["BRL"] = _today_spot(quote["BRL"], "BRL", krw, curve, snap["as_of"])
+        disc["BRL"], fx_vol["BRL"], cross_vol["BRL"] = curve, vol_bk, vol_ub
     return MarketData(
         as_of=snap["as_of"],
-        spot={"KRW": 1.0, "USD": _today_spot(usdkrw, "USD", krw, usd, snap["as_of"]),
-              "JPY": _today_spot(quote["JPY"], "JPY", krw, jpy, snap["as_of"])},
+        spot=spot,
         spot_quote=quote,
-        disc={"KRW": krw, "USD": usd, "JPY": jpy},
+        disc=disc,
         proj={"USD": usd, "JPY": tona, "KRW": cd},
         local={"USD": usd, "JPY": tona, "KRW": cd},
-        fx_vol={c: {k: v / 100 for k, v in _by_int(snap[f"vol_{c}"]).items()} for c in ("USD", "JPY")},
+        fx_vol=fx_vol,
         usdjpy_vol={k: v / 100 for k, v in _by_int(snap["vol_USDJPY"]).items()},
+        cross_vol=cross_vol,
         hist=snap.get("hist", {}),
         source=f"{path.name} ({snap['as_of']})",
         quotes={k: snap.get(k, {}) for k in ("usd_ois", "jpy_ois", "krw_irs", "krw_ccs", "jpy_basis_bp",
-                                     "fx_pts_USD", "fx_pts_JPY", "spot")},
+                                     "fx_pts_USD", "fx_pts_JPY", "fx_pts_BRL", "spot")},
         missing=list(snap.get("missing", [])),
         short_end=bool(snap.get("fx_pts_USD")),
         notes=notes,
         swpt=load_swaptions(krw_curve=cd, notes=notes),
     )
+
+
+def _load_brl(snap: dict, today, usd_h, vol_uk: dict, notes: list):
+    """BRL 자료(M41)가 다 있으면 (BRL 커브, USDBRL 호가, USDBRL 변동성, BRLKRW 합성 변동성), 없으면 None.
+
+    BRLKRW 변동성: log BRLKRW = log USDKRW - log USDBRL 이므로 s^2 = s_UK^2 + s_UB^2 - 2 rho s_UK s_UB,
+    rho = 과거 5년 주간 USDKRW·USDBRL 로그 수익률 상관 (hist.fx_cross_corr.BRL). 만기별 (VOL_TENORS).
+    """
+    usdbrl, pts, vol = snap.get("spot", {}).get("USDBRL"), snap.get("fx_pts_BRL"), snap.get("vol_USDBRL")
+    hist = snap.get("hist", {})
+    rho = hist.get("fx_cross_corr", {}).get("BRL")
+    if not (_num(usdbrl) and pts and vol and _num(rho) and "r_BRL" in hist.get("labels", [])):
+        if usdbrl or pts:
+            notes.append("BRL 호가는 있으나 과거 추정(r_BRL·fx_BRL·USDKRW-USDBRL 상관)이 없어 BRL 거래는 계산하지 않습니다.")
+        return None
+    curve = Curve.from_ql(cv.brl_csa_curve(today, pts, usdbrl, usd_h), "BRL (USD 담보, NDF)")
+    vol_ub = {k: v / 100 for k, v in _by_int(vol).items()}
+    vol_bk = {k: float(np.sqrt(vol_uk[k]**2 + s**2 - 2 * rho * vol_uk[k] * s)) for k, s in vol_ub.items() if k in vol_uk}
+    return curve, usdbrl, vol_ub, vol_bk
 
 
 def load_legacy(path: Path = LEGACY_SNAPSHOT) -> MarketData:

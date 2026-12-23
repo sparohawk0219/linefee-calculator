@@ -13,6 +13,7 @@ KRW (USD 담보)           USDKRW 스왑포인트 1주~12개월 (KRW{n}M)       
                          + KRW 고정 vs SOFR CCS 2~30년 (KRWNSQ)
 JPY (USD 담보)           USDJPY 스왑포인트 1주~12개월 (JPY{n}M)           USD
                          + TONA vs SOFR 베이시스 2~30년 (JYBSS)
+BRL (USD 담보)           USDBRL NDF 포인트 1주~10년 (BCN{n}M, BCN{n}Y)    USD (M41. BRL은 인도 불가라 오프쇼어 NDF가 곧 커브)
 """
 from dataclasses import dataclass
 from functools import lru_cache
@@ -27,6 +28,7 @@ CALENDARS = {
     "USD": ql.UnitedStates(ql.UnitedStates.GovernmentBond),
     "JPY": ql.Japan(),
     "KRW": ql.SouthKorea(ql.SouthKorea.Settlement),
+    "BRL": ql.Brazil(ql.Brazil.Settlement),
 }
 
 # QuantLib 서울 달력(SouthKorea Settlement)에 없는 공휴일. 「관공서의 공휴일에 관한 규정」 제2조 제10호(공직선거법 제34조의
@@ -243,6 +245,15 @@ def jpy_csa_curve(today, basis_bp: dict, points: dict, spot: float, usd: ql.Yiel
     return _build(today, hs)
 
 
+def brl_csa_curve(today, points: dict, spot: float, usd: ql.YieldTermStructureHandle) -> ql.YieldTermStructure:
+    """BRL 할인 커브 (USD 현금 담보, M41). USDBRL NDF 포인트 1주~10년 전부를 FX 스왑으로 넣는다.
+
+    NDF는 BRL 금액을 고정일 환율로 USD 차액결제하지만, 선도환율 F = S x DF_USD / DF_BRL 관계는 인도 선도와 같다.
+    그래서 USD 커브와 NDF 포인트만으로 BRL 할인계수가 정해진다 (일수 계산·복리 관행을 가정하지 않는다).
+    """
+    return _build(today, _fx_helpers(points, spot, "BRL", usd))
+
+
 def flat_curve(today, rate: float) -> ql.YieldTermStructure:
     return ql.FlatForward(today, rate, DC365)
 
@@ -269,6 +280,36 @@ def start_date(today: ql.Date, product: str, ccys) -> ql.Date:
     return calendar(ccys).advance(today, spot_lag(product, ccys), ql.Days)
 
 
+ND_FIX_DAYS = 2   # ND 거래 고정일 = 결제일 2영업일 전 (그 통화 달력. BRL PTAX, KRW·JPY 고정 환율 관행, M42)
+
+
+def _dates(today: ql.Date, product: str, ccys: tuple, n_months: int, freq: int) -> list:
+    cal = calendar(ccys)
+    eff = start_date(today, product, ccys)
+    end = eff + ql.Period(n_months, ql.Months)
+    if product == "FXFWD":
+        return [eff, cal.adjust(end, MF)]
+    return list(ql.Schedule(eff, end, ql.Period(12 // freq, ql.Months), cal, MF, MF, ql.DateGeneration.Backward, False))
+
+
+def day_counter(day_count: str) -> ql.DayCounter:
+    """다리 일수 계산. BUS/252 = 브라질 영업일 / 252 (M41, 복리는 trade.fixed_amounts가 지수식으로 한다)."""
+    if day_count == "ACT/360":
+        return ql.Actual360()
+    if day_count == "BUS/252":
+        return ql.Business252(CALENDARS["BRL"])
+    return DC365
+
+
+@lru_cache(maxsize=4096)
+def fixing_times(as_of: str, product: str, ccys: tuple, n_months: int, freq: int, ccy: str) -> np.ndarray:
+    """ND 다리 지급일별 고정일 시점 (년, ACT/365F): 지급일에서 ccy 달력으로 ND_FIX_DAYS 영업일 전. 평가일보다 앞이면 평가일."""
+    today = qdate(as_of)
+    pays = _dates(today, product, ccys, n_months, freq)[1:]
+    fx = [max(CALENDARS[ccy].advance(d, -ND_FIX_DAYS, ql.Days), today) for d in pays]
+    return np.array([DC365.yearFraction(today, d) for d in fx])
+
+
 @lru_cache(maxsize=4096)
 def schedule(as_of: str, product: str, ccys: tuple, n_months: int, freq: int, day_count: str) -> Sched:
     """시작일 = start_date (통화쌍은 현물 결제일 관행, 같은 통화는 결제 지연 영업일), 만기일 = 시작일 + 만기(조정 전 날짜).
@@ -278,16 +319,8 @@ def schedule(as_of: str, product: str, ccys: tuple, n_months: int, freq: int, da
     FX 선도는 만기일(수정 익영업일) 한 번. 지급 지연(OIS 2영업일)은 반영하지 않는다.
     """
     today = qdate(as_of)
-    cal = calendar(ccys)
-    eff = start_date(today, product, ccys)
-    end = eff + ql.Period(n_months, ql.Months)
-    if product == "FXFWD":
-        dates = [eff, cal.adjust(end, MF)]
-    else:
-        sch = ql.Schedule(eff, end, ql.Period(12 // freq, ql.Months), cal, MF, MF,
-                          ql.DateGeneration.Backward, False)
-        dates = list(sch)
-    dc = ql.Actual360() if day_count == "ACT/360" else DC365
+    dates = _dates(today, product, ccys, n_months, freq)
+    dc = day_counter(day_count)
     t = np.array([DC365.yearFraction(today, d) for d in dates])
     accr = np.array([dc.yearFraction(a, b) for a, b in zip(dates[:-1], dates[1:])])
     return Sched(pay=t[1:], start=t[:-1], accr=accr)

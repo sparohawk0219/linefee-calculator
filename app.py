@@ -55,13 +55,16 @@ from linefee.engine import KAPPA_FLOOR, leg_annuity_krw, leg_value_today, trade_
 from linefee.pricing import (Run, annual_pnl, breakeven, fee_unit_pv, market_gap,  # noqa: E402
                              market_hedge, par_client, run)
 from linefee import callable as cl  # noqa: E402
-from linefee.trade import (BA_CVA_RW, CCP_REG_MPOR_DAYS, CSA, BankParams, CallSpec, Counterparty, Leg,  # noqa: E402
-                           MutualBreak, Trade, build_deal, fee_delta, untradable)
+from linefee.trade import (BA_CVA_RW, CCP_REG_MPOR_DAYS, CSA, NON_DELIVERABLE, BankParams, CallSpec,  # noqa: E402
+                           Counterparty, Leg, MutualBreak, Trade, build_deal, fee_delta, price_leg, untradable)
+from linefee.trade import exponential as leg_is_exp  # noqa: E402
 from ui import ccf, store  # noqa: E402
 
 OKU = 1e8
-CCYS = ["KRW", "USD", "JPY"]
-UNIT = {"KRW": (1e8, "억원"), "JPY": (1e8, "억엔"), "USD": (1e6, "백만달러")}
+CCYS = ["KRW", "USD", "JPY", "BRL"]
+UNIT = {"KRW": (1e8, "억원"), "JPY": (1e8, "억엔"), "USD": (1e6, "백만달러"), "BRL": (1e6, "백만헤알")}
+CCY_NAME = {"KRW": "원", "USD": "달러", "JPY": "엔", "BRL": "헤알"}
+NO_FLOAT = {"KRW", "BRL"}   # 화면에서 고정금리만 받는 통화 (원화 CCS 다리 관행, BRL은 변동 지표 커브 없음)
 CCP_NAME, CCP_RW = "CCP (KRX·LCH)", 0.02   # 원화 IRS·달러 OIS의 CCP 헤지 상대 (적격 CCP, 거래 익스포저 위험가중치 2%). BTB·딜러 라인은 IRS_HEDGES에서 고른다
 SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100"]   # 범주색 1~4번 (고정 순서)
 BTB, LINE, DIRECT = "BTB (같은 조건)", "딜러 라인 (Par)", "직접 입력"
@@ -95,6 +98,27 @@ PRESETS = ["엔/원 30년 CCS (공공기관 A 중개)", "USD/KRW 5년 CCS (기�
            "원화 IRS 5년 (기업, 고정 지급)", "달러 OIS 3년 (기업, 고정 지급)"]
 
 
+def nd_on(ccys) -> bool:
+    """ND(차액결제) 여부: 화면 선택, 인도 불가 통화(BRL)가 있으면 항상 ND (M42)."""
+    return bool(st.session_state.get("nd")) or bool(NON_DELIVERABLE & set(ccys))
+
+
+def pair_price(a: str, b: str) -> int:
+    """FX 선도 두 다리 통화 (a, b) 중 가격 통화 위치 (trade.price_leg 규칙: KRW, 없으면 USD가 아닌 쪽)."""
+    return price_leg(Trade([Leg(a, 1.0, "receive"), Leg(b, 1.0, "pay")], 1.0, "FXFWD", nd=True))
+
+
+def fx_units(trade: Trade) -> tuple[int, str, str, int]:
+    """FX 선도 화면 단위 (배수, 단위 이름, 숫자 뒤 글자, 소수 자리). 원/외화 1단위(엔은 100엔당),
+    KRW 다리가 없으면 가격 통화/기준 통화 1단위 (USDBRL NDF: 헤알/달러, 소수 4자리)."""
+    k = price_leg(trade)
+    p, b = trade.legs[k].ccy, trade.legs[1 - k].ccy
+    if p == "KRW":
+        qu = 100 if b == "JPY" else 1
+        return qu, ("원/100엔" if qu == 100 else "원/외화 1단위"), "원", 2
+    return 1, f"{CCY_NAME[p]}/{CCY_NAME[b]}", CCY_NAME[p], 4
+
+
 def fee_loc_label(loc: str, fx: bool) -> str:
     if loc == "hedge":
         return "헤지 선도환율 마진" if fx else "딜러에게 주는 다리에서 차감"
@@ -103,7 +127,7 @@ def fee_loc_label(loc: str, fx: bool) -> str:
 
 def money_ko(amount: float, ccy: str) -> str:
     """금액을 사람이 읽는 말로 (예: 2억 달러, 3,000만 달러, 1조 2,000억원). 입력 칸 옆 확인용."""
-    name = {"KRW": "원", "USD": "달러", "JPY": "엔"}[ccy]
+    name = CCY_NAME[ccy]
     v = round(abs(amount))
     if v < 10_000:
         return f"{v:,}{name}"
@@ -191,6 +215,7 @@ def load_preset():
         return
     ss["_last_preset"] = name
     ss["mb_side"] = "없음"   # 예시에는 Mutual Break가 없다
+    ss["nd"] = False         # 예시는 모두 인도 거래
     ss["upfront_oku"] = 0.0
     ss.pop("_preset_unmatched", None)
     if name == "엔/원 30년 CCS (공공기관 A 중개)":
@@ -291,12 +316,13 @@ def set_client_par():
     if not mat_ok(ss.get("mat")):
         return
     m = get_market(MARKETS[ss["market_src"]])
-    tr = Trade([_leg_from_state("cr_", "receive", prod), _leg_from_state("cp_", "pay", prod)], ss["mat"], prod)
+    legs = [_leg_from_state("cr_", "receive", prod), _leg_from_state("cp_", "pay", prod)]
+    tr = Trade(legs, ss["mat"], prod, nd=nd_on(l.ccy for l in legs))
     par = par_client(tr, m)
     if prod == "FXFWD":
-        k = next(i for i, l in enumerate(par.legs) if l.ccy == "KRW")
+        k = price_leg(par)
         pre = "cr_" if k == 0 else "cp_"
-        ss[pre + "amt"] = par.legs[k].notional / UNIT["KRW"][0]
+        ss[pre + "amt"] = par.legs[k].notional / UNIT[par.legs[k].ccy][0]
     else:
         leg = par.legs[0]
         if leg.kind == "fixed":
@@ -307,9 +333,12 @@ def set_client_par():
 
 LEG_FIELDS = ("ccy", "amt", "kind", "rate", "spread", "freq", "dc", "fx_end")
 LEG_PAIR = {"cr_": "cp_", "cp_": "cr_", "hr_": "hp_", "hp_": "hr_"}
-CCY_DC = {"KRW": "ACT/365", "JPY": "ACT/365", "USD": "ACT/360"}   # 통화를 바꿀 때 채우는 일수 계산 관행
-# 통화를 바꿀 때 채우는 연 지급 횟수 (통화, 금리 형태): 원화 분기, 달러 SOFR 변동 분기·달러 고정(OIS) 연 1회, 엔(TONA) 연 1회
-CCY_FREQ = {("KRW", "fixed"): 4, ("USD", "float"): 4, ("USD", "fixed"): 1, ("JPY", "fixed"): 1, ("JPY", "float"): 1}
+CCY_DC = {"KRW": "ACT/365", "JPY": "ACT/365", "USD": "ACT/360", "BRL": "BUS/252"}   # 통화를 바꿀 때 채우는 일수 계산 관행
+# 통화를 바꿀 때 채우는 연 지급 횟수 (통화, 금리 형태): 원화 분기, 달러 SOFR 변동 분기·달러 고정(OIS) 연 1회, 엔(TONA) 연 1회,
+# 헤알 고정 반기 (BUS/252 지수 복리, M41)
+CCY_FREQ = {("KRW", "fixed"): 4, ("USD", "float"): 4, ("USD", "fixed"): 1, ("JPY", "fixed"): 1, ("JPY", "float"): 1,
+            ("BRL", "fixed"): 2}
+DAY_COUNTS = ["ACT/365", "ACT/360", "BUS/252"]
 
 
 def _apply_conv(prefix: str):
@@ -330,13 +359,18 @@ def on_leg_kind_change(prefix: str):
 
 
 def _krw_per_unit(ccy: str, other: str, m, fwd: bool) -> float:
-    """외화 1단위의 원화 값. FX 선도(고객 다리)는 그 만기의 시장 선도환율, 그 밖은 현물 호가."""
+    """통화 1단위의 원화 값. FX 선도(고객 다리)의 기준 통화는 그 만기의 시장 선도환율(가격 통화)을 원화로 바꾼 값,
+    가격 통화와 그 밖은 현물 호가 (KRW 쌍이면 원/외화 선도 그대로, USDBRL이면 헤알/달러 선도 x BRLKRW 현물)."""
     ss = st.session_state
-    if not fwd or ccy == "KRW" or other != "KRW" or not mat_ok(ss.get("mat")):
+    if not fwd or ccy == other or not mat_ok(ss.get("mat")):
+        return m.spot_quote[ccy]
+    p = other if pair_price(ccy, other) == 1 else ccy
+    if p == ccy:
         return m.spot_quote[ccy]
     u = UNIT[ccy][0]
-    probe = Trade([Leg("KRW", u * m.spot_quote[ccy], "receive"), Leg(ccy, u, "pay")], ss["mat"], "FXFWD")
-    return par_client(probe, m).legs[0].notional / u
+    probe = Trade([Leg(p, u * m.spot_quote[ccy] / m.spot_quote[p], "receive"), Leg(ccy, u, "pay")], ss["mat"], "FXFWD",
+                  nd=nd_on((p, ccy)))
+    return par_client(probe, m).legs[0].notional / u * m.spot_quote[p]
 
 
 def sync_notional(src: str):
@@ -367,8 +401,10 @@ def on_leg_ccy_change(prefix: str):
         clear_counterparties()
         ss["preset"] = None   # 통화가 바뀌면 더 이상 예시 거래가 아니다
     ccy = ss[prefix + "ccy"]
-    if ccy == "KRW":
+    if ccy in NO_FLOAT:
         ss[prefix + "kind"] = "fixed"
+    if ccy in NON_DELIVERABLE:
+        ss["nd"] = True
     elif ccy == "USD" and ss.get("product") == "CCS":
         ss[prefix + "kind"] = "float"
     _apply_conv(prefix)
@@ -422,13 +458,22 @@ def fill_market():
         return
     m = get_market(MARKETS[ss["market_src"]])
     pre = ("cr_", "cp_")
-    tr = Trade([_leg_from_state("cr_", "receive", prod), _leg_from_state("cp_", "pay", prod)], ss["mat"], prod)
-    solve = next((i for i, l in enumerate(tr.legs) if l.ccy == "KRW"), tr.leg("receive"))
+    legs = [_leg_from_state("cr_", "receive", prod), _leg_from_state("cp_", "pay", prod)]
+    if any(l.ccy not in m.disc for l in legs):
+        return
+    tr = Trade(legs, ss["mat"], prod, nd=nd_on(l.ccy for l in legs))
+    # 푸는 다리: 원화, 없으면 변동 지표 커브가 없는 고정 다리(BRL: 자국 통화 시장 고정금리를 따로 정할 수 없다), 없으면 은행 수취
+    no_float = [i for i, l in enumerate(tr.legs) if l.kind == "fixed" and l.ccy not in m.proj]
+    solve = next((i for i, l in enumerate(tr.legs) if l.ccy == "KRW"), no_float[0] if no_float else tr.leg("receive"))
     for i, l in enumerate(tr.legs):
-        if i != solve:
+        if i != solve and not (l.kind == "fixed" and l.ccy not in m.proj):
             tr = tr.bumped(i, (_own_par_rate(tr, i, m) if l.kind == "fixed" else 0.0) - l.rate)
-    leg = tr.legs[solve]
-    tr = tr.bumped(solve, -trade_value_today(tr, m) / (leg.sign * leg_annuity_krw(leg, tr, m)))
+    for _ in range(20 if leg_is_exp(tr.legs[solve]) else 1):   # BUS/252 지수 복리는 금리에 비선형: 뉴턴 반복
+        leg = tr.legs[solve]
+        v = trade_value_today(tr, m)
+        if abs(v) < 1e-3 and _:
+            break
+        tr = tr.bumped(solve, -v / (leg.sign * leg_annuity_krw(leg, tr, m)))
     for i, l in enumerate(tr.legs):
         if l.kind == "fixed":
             ss[pre[i] + "rate"] = round(l.rate * 100, 6)
@@ -442,14 +487,13 @@ def on_mat_change():
     if st.session_state.get("product") in IRS_CONV:
         set_irs_par()
     elif st.session_state.get("product") == "FXFWD":   # 선도환율이 만기에 따라 바뀐다: 외화 다리 기준으로 원화 금액을 다시 채운다
-        ss = st.session_state
-        sync_notional("cp_" if ss.get("cr_ccy") == "KRW" else "cr_")
+        ss = st.session_state   # 기준 통화 다리(가격 통화가 아닌 쪽)를 기준으로
+        sync_notional("cp_" if pair_price(ss.get("cr_ccy"), ss.get("cp_ccy")) == 0 else "cr_")
 
 
 def fx_quote_unit(trade: Trade) -> int:
-    """FX 선도 화면 단위: 엔은 100엔당 원, 그 외 1단위당 원."""
-    fx = next((l for l in trade.legs if l.ccy != "KRW"), None)
-    return 100 if fx is not None and fx.ccy == "JPY" else 1
+    """FX 선도 화면 단위 배수: 엔은 100엔당 원, 그 외 1단위 (fx_units)."""
+    return fx_units(trade)[0]
 
 
 def clear_counterparties():
@@ -491,7 +535,8 @@ if "initialized" not in st.session_state:
     load_preset()
 for _k, _v in {"call_on": False, "call_form": CALL_FORMS[0], "call_kind": CALL_KINDS[0], "call_first": 1.0,
                "call_freq": 1, "irs_amt": 1000.0, "irs_dir": IRS_DIRS[0],
-               "irs_rate": 0.0, "irs_spread": 0.0, "fee_bp": 10.0, "fee_fx": 1.0, "mb_side": "없음", "mb_at": 5.0}.items():
+               "irs_rate": 0.0, "irs_spread": 0.0, "fee_bp": 10.0, "fee_fx": 1.0, "mb_side": "없음", "mb_at": 5.0,
+               "nd": False}.items():
     st.session_state.setdefault(_k, _v)
 
 # 화면에 그리지 않은 위젯의 session_state는 Streamlit이 지운다 (예: IRS·OIS 화면에서는 두 다리 위젯이 없다).
@@ -524,19 +569,22 @@ def leg_inputs(prefix: str, title: str, note: str, direction: str, product: str)
     c[1].caption(f"= {money_ko(amt * unit, ccy)}")
     if product == "FXFWD":
         return Leg(ccy, amt * unit, direction, rate=0.0, final_exchange=True)
-    kinds = ["fixed"] if ccy == "KRW" else ["fixed", "float"]
+    kinds = ["fixed"] if ccy in NO_FLOAT else ["fixed", "float"]
     if ss.get(prefix + "kind") not in kinds:
         ss[prefix + "kind"] = "fixed"
     kind = c[2].radio("금리 형태", kinds, key=prefix + "kind", horizontal=True,
                       on_change=on_leg_kind_change, args=(prefix,),
-                      format_func=lambda k: "고정" if k == "fixed" else ("SOFR" if ccy == "USD" else "TONA") + " 변동")
+                      format_func=lambda k: "고정" if k == "fixed" else FLOAT_INDEX.get(ccy, "") + " 변동")
     d = st.columns([1.5, 1, 1, 1.2], vertical_alignment="bottom")
     if kind == "fixed":
         rate = d[0].number_input("고정금리 (%)", key=prefix + "rate", step=0.01, format="%.4f") / 100
     else:
         rate = d[0].number_input("가산 스프레드 (bp)", key=prefix + "spread", step=1.0, format="%.2f") / 1e4
     freq = d[1].selectbox("연 지급 횟수", [1, 2, 4], key=prefix + "freq")
-    dc = d[2].selectbox("일수 계산", ["ACT/365", "ACT/360"], key=prefix + "dc")
+    if ss.get(prefix + "dc") not in DAY_COUNTS:
+        ss[prefix + "dc"] = CCY_DC.get(ccy, "ACT/365")
+    dc = d[2].selectbox("일수 계산", DAY_COUNTS, key=prefix + "dc",
+                        help="BUS/252: 브라질 영업일/252, 지수 복리 (1 + 금리)^(영업일/252) (헤알 관행)")
     fx_end = d[3].checkbox("만기 원금 교환", key=prefix + "fx_end")
     return Leg(ccy, amt * unit, direction, kind, rate, freq, dc, fx_end)
 
@@ -1140,15 +1188,15 @@ def validate() -> list[str]:
             continue
         if any(l.ccy not in (m.local if l.discount == "local" else m.disc) for l in tr.legs):
             errs.append(f"선택한 시장 데이터({m.source})에 이 통화의 커브가 없습니다. 다른 통화를 고르거나 관리자에게 문의하세요")
-        if tr.product == "FXFWD" and "KRW" not in tr.currencies:
-            errs.append(f"FX 선도는 한 다리가 KRW여야 합니다. {where}에서 한 다리의 통화를 KRW로 바꾸세요")
+        if tr.product == "FXFWD" and not ({"KRW", "USD"} & tr.currencies):
+            errs.append(f"FX 선도는 한 다리가 KRW 또는 USD여야 합니다. {where}에서 한 다리의 통화를 바꾸세요")
     return sorted(set(errs))
 
 
 def size_warnings(trades: list, fee_bp_in: float) -> list[str]:
     """이상한 크기의 입력(단위를 틀렸을 가능성)에 대한 경고 문장. 문턱은 정상 입력이 걸리지 않게 넉넉히 잡았다."""
     out = []
-    big = {"KRW": 30_000e8, "USD": 2_000e6, "JPY": 3_000e8}   # 원화 3조, 2십억 달러, 3천억 엔
+    big = {"KRW": 30_000e8, "USD": 2_000e6, "JPY": 3_000e8, "BRL": 10_000e6}   # 원화 3조, 2십억 달러, 3천억 엔, 100억 헤알
     for tr in trades:
         for l in tr.legs:
             if l.notional > big[l.ccy]:
@@ -1228,9 +1276,15 @@ with left:
                 st.caption("현물 호가 " + ", ".join(f"1 {c} = {m.spot_quote[c]:,.4f}원" for c in dict.fromkeys(_fx)))
             leg_r = leg_inputs("cr_", "은행 수취 다리", "고객이 지급", "receive", product)
             leg_p = leg_inputs("cp_", "은행 지급 다리", "고객이 수취", "pay", product)
-            client_trade = Trade([leg_r, leg_p], mat, product)
-            if product == "FXFWD" and "KRW" not in (leg_r.ccy, leg_p.ccy):
-                st.warning("FX 선도는 한 다리가 KRW여야 합니다. 한 다리의 통화를 KRW로 바꾸세요. 이대로는 계산하지 않습니다.")
+            forced = sorted(NON_DELIVERABLE & {leg_r.ccy, leg_p.ccy})
+            if forced:
+                ss["nd"] = True
+            nd = st.checkbox("ND (USD 차액결제)", key="nd", disabled=bool(forced),
+                             help="USD가 아닌 다리의 현금흐름을 결제일 2영업일 전 고정 환율로 USD로 바꿔 차액만 USD로 주고받는다 (M42). "
+                                  + (f"{'·'.join(forced)}는 인도 불가 통화라 항상 ND" if forced else ""))
+            client_trade = Trade([leg_r, leg_p], mat, product, nd=nd)
+            if product == "FXFWD" and not ({"KRW", "USD"} & {leg_r.ccy, leg_p.ccy}):
+                st.warning("FX 선도는 한 다리가 KRW 또는 USD여야 합니다. 한 다리의 통화를 바꾸세요. 이대로는 계산하지 않습니다.")
         if product == "CCS" and leg_r.ccy != leg_p.ccy and all(l.ccy in m.spot for l in (leg_r, leg_p)) \
                 and leg_r.notional > 0 and leg_p.notional > 0:
             implied = (leg_r.notional * m.spot_quote[leg_r.ccy]) / (leg_p.notional * m.spot_quote[leg_p.ccy]) - 1
@@ -1300,7 +1354,7 @@ with left:
                 st.caption("헤지 다리도 명목 연동(현물환율)이 켜져 있다 (1번의 명목 연동을 따른다)")
             h_r = leg_inputs("hr_", "헤지 수취 다리", "딜러가 지급", "receive", product)
             h_p = leg_inputs("hp_", "헤지 지급 다리", "딜러가 수취", "pay", product)
-            hedge_trade = Trade([h_r, h_p], mat, product)
+            hedge_trade = Trade([h_r, h_p], mat, product, nd=client_trade.nd or bool(NON_DELIVERABLE & {h_r.ccy, h_p.ccy}))
         # Mutual Break (M38): N년 1회, 무조건 실행. 콜러블에는 붙이지 않는다. CCP 청산 거래에는 조항이 없다
         mutual_break = None
         if client_trade.call is not None:
@@ -1341,9 +1395,9 @@ with left:
         fee_in = 0.0
         if hedge_kind != "direct" and fee_loc != "upfront":
             if is_fx:
-                qu_in = fx_quote_unit(client_trade)
-                fee_in = c2.number_input(f"라인피 (원/{'100엔' if qu_in == 100 else '외화 1단위'})",
-                                         key="fee_fx", step=0.1, format="%.2f", help="선도환율 마진") / qu_in
+                qu_in, ul_in, _, dp_in = fx_units(client_trade)
+                fee_in = c2.number_input(f"라인피 ({ul_in})", key="fee_fx", step=0.1 if dp_in == 2 else 0.001,
+                                         format=f"%.{dp_in}f", help="선도환율 마진") / qu_in
             else:
                 fee_in = c2.number_input("라인피 (연 bp)", key="fee_bp", step=1.0, help="해당 다리 명목 기준")
         upfront = 0.0
@@ -1353,15 +1407,16 @@ with left:
         loc_key = {RUN_C: "client", RUN_H: "hedge", "upfront": "upfront"}[fee_loc]
 
         # 시장가 대비 차이 (라인피 전). 딜러 라인·CCP는 고객 거래가 라인피만큼만 오프마켓이라는 전제
-        QU = fx_quote_unit(client_trade) if is_fx else 1
-        GAP_UNIT = ("원/100엔" if QU == 100 else "원/외화 1단위") if is_fx else "bp"
+        FXU = fx_units(client_trade) if is_fx else None
+        QU = FXU[0] if is_fx else 1
+        GAP_UNIT = FXU[1] if is_fx else "bp"
         for _w in size_warnings([client_trade] + ([hedge_trade] if hedge_trade else []),
                                 fee_in if (hedge_kind != "direct" and not is_fx and fee_loc != "upfront") else 0.0):
             st.warning(_w)
         if not validate():
             gap = (_callable_gap(client_trade)[0] if client_trade.call is not None else market_gap(client_trade, m)) \
                 * (QU if is_fx else 1e4)
-            gap_txt_now = f"{nz(gap):+,.2f}{'원' if is_fx else 'bp'}"
+            gap_txt_now = (f"{nz(gap, FXU[3]):+,.{FXU[3]}f}{FXU[2]}" if is_fx else f"{nz(gap):+,.2f}bp")
             if hedge_kind in ("line", "ccp"):
                 tol = 0.05 if is_fx else 0.1
                 if abs(gap) > tol:
@@ -1419,7 +1474,7 @@ with left:
             st.session_state["result"] = dict(deal=deal, base=base, be=be, zero=zero, be_running=be_running,
                                               hedge_kind=hedge_kind, loc=loc_key, fee=fee_delta(client_trade, fee_in),
                                               upfront=upfront * OKU, unit_pv=fee_unit_pv(deal, m, params), is_fx=is_fx,
-                                              qu=QU, client_no_fee=client_trade, params=params, sig=sig,
+                                              qu=QU, fx_units=FXU, client_no_fee=client_trade, params=params, sig=sig,
                                               product_key=product, ccf=ccf_use, bank=bank_el(deal, m, base))
 
 
@@ -1472,10 +1527,12 @@ def _df_height(n_rows: int) -> int:
 def render_result(res: dict):
     """오른쪽 결과 영역: 답(손익분기 라인피·손익) → 손익 단계 차트 → 세부 탭."""
     r, be, deal, fx_mode, rp, qu = res["base"], res["be"], res["deal"], res["is_fx"], res["params"], res["qu"]
-    # 화면 단위: 통화스왑·IRS는 연 bp(조정 다리 명목 기준), FX 선도는 원/외화 1단위(엔은 100엔당)
-    UL = ("원/100엔" if qu == 100 else "원/외화 1단위") if fx_mode else "연 bp"
+    # 화면 단위: 통화스왑·IRS는 연 bp(조정 다리 명목 기준), FX 선도는 원/외화 1단위(엔은 100엔당, KRW가 없으면 가격/기준 통화)
+    fxu = res.get("fx_units") or (qu, "원/100엔" if qu == 100 else "원/외화 1단위", "원", 2)
+    UL = fxu[1] if fx_mode else "연 bp"
+    dp = fxu[3] if fx_mode else 2
     conv = (lambda krw: krw / res["unit_pv"] * qu) if fx_mode else (lambda krw: krw / res["unit_pv"] * 1e4)
-    fmt = (lambda d: f"{d * qu:,.2f}원") if fx_mode else (lambda d: f"{d * 1e4:,.2f}bp")
+    fmt = (lambda d: f"{d * qu:,.{dp}f}{fxu[2]}") if fx_mode else (lambda d: f"{d * 1e4:,.2f}bp")
     hb = r.breakeven_hurdle()
     ct = res["client_no_fee"]
     hk = {"btb": "BTB", "line": "딜러 라인 Par", "ccp": "CCP", "direct": "직접 입력"}[res["hedge_kind"]]
@@ -1486,10 +1543,9 @@ def render_result(res: dict):
     where = "고객" if deal.solve_on == "client" else "헤지"
     answer, second = None, None
 
-    def fwd_rate(tr: Trade) -> float:
-        krw = next(l for l in tr.legs if l.ccy == "KRW")
-        fx = next(l for l in tr.legs if l.ccy != "KRW")
-        return krw.notional / fx.notional
+    def fwd_rate(tr: Trade) -> float:   # 가격 통화 / 기준 통화
+        k = price_leg(tr)
+        return tr.legs[k].notional / tr.legs[1 - k].notional
 
     if res["hedge_kind"] in ("btb", "line", "ccp") and res["loc"] != "upfront":
         need = res["fee"] + be.extra
@@ -1497,13 +1553,14 @@ def render_result(res: dict):
                       delta=f"제안 {fmt(res['fee'])} → {gap_txt(be.extra)}", delta_color=gap_color)
         if fx_mode:
             base_k = fwd_rate(res["client_no_fee"])
-            sgn = 1 if next(l for l in deal.client_trade.legs if l.ccy == "KRW").direction == "receive" else -1
+            sgn = 1 if deal.client_trade.legs[price_leg(deal.client_trade)].direction == "receive" else -1
             if res["loc"] == "hedge":   # 라인피가 헤지 쪽 마진이면 고객 환율은 그대로고 헤지 환율이 바뀐다 (L-054)
-                second = dict(label=f"손익분기 헤지 선도환율 ({UL})", value=f"{(base_k - sgn * need) * qu:,.2f}",
-                              delta=f"고객 환율 {base_k * qu:,.2f} 그대로, 마진 전 헤지 {base_k * qu:,.2f}", delta_color="off")
+                second = dict(label=f"손익분기 헤지 선도환율 ({UL})", value=f"{(base_k - sgn * need) * qu:,.{dp}f}",
+                              delta=f"고객 환율 {base_k * qu:,.{dp}f} 그대로, 마진 전 헤지 {base_k * qu:,.{dp}f}",
+                              delta_color="off")
             else:
-                second = dict(label=f"손익분기 고객 선도환율 ({UL})", value=f"{(base_k + sgn * need) * qu:,.2f}",
-                              delta=f"마진 전 {base_k * qu:,.2f}", delta_color="off")
+                second = dict(label=f"손익분기 고객 선도환율 ({UL})", value=f"{(base_k + sgn * need) * qu:,.{dp}f}",
+                              delta=f"마진 전 {base_k * qu:,.{dp}f}", delta_color="off")
         elif res["hedge_kind"] == "btb":
             second = dict(label="BTB upfront로만 받는다면", value=f"{-res['zero'].net / OKU:,.1f}억원",
                           delta="거래일 현금으로만", delta_color="off",
@@ -1517,10 +1574,10 @@ def render_result(res: dict):
         tr = deal.client_trade if deal.solve_on == "client" else deal.hedge_trade
         if fx_mode:
             now = fwd_rate(tr)
-            krw = next(l for l in tr.legs if l.ccy == "KRW")
-            target = now + (1 if krw.direction == "receive" else -1) * be.extra
-            answer = dict(label=f"{where} 손익분기 선도환율 ({UL})", value=f"{target * qu:,.2f}",
-                          delta=f"현재 {now * qu:,.2f} → {gap_txt(be.extra)}", delta_color=gap_color)
+            pl = tr.legs[price_leg(tr)]
+            target = now + (1 if pl.direction == "receive" else -1) * be.extra
+            answer = dict(label=f"{where} 손익분기 선도환율 ({UL})", value=f"{target * qu:,.{dp}f}",
+                          delta=f"현재 {now * qu:,.{dp}f} → {gap_txt(be.extra)}", delta_color=gap_color)
         else:
             leg = tr.legs[tr.leg("receive" if deal.solve_on == "client" else "pay")]
             sign = 1 if deal.solve_on == "client" else -1
@@ -1665,7 +1722,7 @@ def render_result(res: dict):
             fee_txt = f"upfront {res['upfront'] / OKU:,.2f}억원"
         else:
             fee_num = res["fee"] * (1 if fx_mode else 1e4) * (100 if qu == 100 else 1)
-            fee_txt = f"{fee_num:,.2f}{'원/100엔' if qu == 100 else '원/외화 1단위'}" if fx_mode else f"연 {fee_num:,.2f}bp"
+            fee_txt = f"{fee_num:,.{dp}f}{UL}" if fx_mode else f"연 {fee_num:,.2f}bp"
             fee_txt += f" ({fee_loc_label(res['loc'], fx_mode)})"
             if res["upfront"]:
                 fee_txt += f", upfront {res['upfront'] / OKU:,.2f}억원"

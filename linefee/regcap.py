@@ -164,6 +164,18 @@ def credit_rw_profile(cp: Counterparty, m: np.ndarray):
 # SIMM (RatesFX delta, 계산통화 USD, 단독, 임계치 없음)
 # ---------------------------------------------------------------------------
 LOW_VOL = {"JPY"}
+# SIMM 33.(1) 일반 변동성 통화 (v2.8). LOW_VOL도 아니고 여기도 없으면 고변동성 (BRL 등, rw_high). FX는 BRL도 일반 그룹 (67~68)
+REGULAR_VOL = {"USD", "EUR", "GBP", "CHF", "AUD", "NZD", "CAD", "SEK", "NOK", "DKK", "HKD", "KRW", "SGD", "TWD"}
+
+
+def ir_risk_weights(ccy: str, prm: dict, version: str) -> np.ndarray:
+    if ccy in LOW_VOL:
+        return np.array(prm["rw_low"])
+    if ccy in REGULAR_VOL:
+        return np.array(prm["rw_regular"])
+    if prm.get("rw_high") is None:
+        raise ValueError(f"SIMM {version}의 고변동성 통화 금리 위험가중치가 없다 ({ccy}). 2.8+2512로 계산한다")
+    return np.array(prm["rw_high"])
 
 
 def _flows_for_simm(leg, trade: Trade, t: float, m: MarketData) -> tuple[np.ndarray, np.ndarray]:
@@ -274,7 +286,7 @@ def simm_im(trade: Trade, t: float, m: MarketData, version: str, vega_vr: np.nda
         fx_pv = {trade.legs[0].ccy: fx_value}
     kk, ss = [], []
     for ccy, s in k_b.items():
-        rw = np.array(prm["rw_low"] if ccy in LOW_VOL else prm["rw_regular"])
+        rw = ir_risk_weights(ccy, prm, version)
         ws = rw * s
         k2 = ws @ prm["tenor_corr"] @ ws
         ws_sum = ws.sum()

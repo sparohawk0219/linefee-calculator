@@ -58,11 +58,11 @@ def fx_outright(m, ccy, label):
                     Leg("KRW", 1e6 * 1300, "pay", final_exchange=True)], _months(label), "FXFWD")
         h = market_hedge(tr, m)
         return next(l for l in h.legs if l.ccy == "KRW").notional / 1e6
-    # USDJPY: 달러·엔 선도 (뉴욕·도쿄 영업일). 헤지(미러)의 은행 지급 다리(USD) 금액을 조정한다
+    # USDJPY: 달러·엔 선도 (뉴욕·도쿄 영업일). KRW 다리가 없으면 가격 통화(USD가 아닌 다리, 엔) 금액을 조정한다 (trade.price_leg)
     tr = Trade([Leg("USD", 1e6, "receive", final_exchange=True),
                 Leg("JPY", 1e6 * 150, "pay", final_exchange=True)], _months(label), "FXFWD")
     h = market_hedge(tr, m)
-    return 1e6 * 150 / next(l for l in h.legs if l.ccy == "USD").notional
+    return next(l for l in h.legs if l.ccy == "JPY").notional / 1e6
 
 
 def _t(m, d) -> float:

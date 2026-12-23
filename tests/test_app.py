@@ -236,6 +236,39 @@ def test_interbank_break():
     check("CCP 헤지: Mutual Break는 고객 거래에만", list(at.radio(key="mb_side").options) == ["없음", "고객 거래"])
 
 
+def test_brl_nd():
+    print("BRL/USD ND 통화스왑·USDBRL NDF (M41·M42)")
+    at = new_app()
+    ss = at.session_state
+    at.selectbox(key="preset").set_value("USD/KRW 5년 CCS (기업)").run()
+    nd = next(c for c in at.checkbox if c.key == "nd")
+    check("예시(USD/KRW)는 인도 거래, ND 선택 가능", nd.value is False and not nd.disabled)
+    nd.check().run()
+    res = calc(at)
+    check("USD/KRW ND 통화스왑 계산", res["deal"].client_trade.nd and res["deal"].hedge_trade.nd)
+    at.selectbox(key="cr_ccy").set_value("BRL").run()
+    nd = next(c for c in at.checkbox if c.key == "nd")
+    check("BRL을 고르면 ND 고정 (끌 수 없음), 일수 BUS/252·반기·고정",
+          nd.value is True and nd.disabled and ss["cr_dc"] == "BUS/252" and ss["cr_freq"] == 2 and ss["cr_kind"] == "fixed")
+    check("BRL 고정금리가 시장 조건으로 채워짐 (8~20%)", 8.0 < ss["cr_rate"] < 20.0, )
+    check("BRL 다리 명목 = USD 명목 x USDBRL (현물 연동, 4~8)", 4.0 < ss["cr_amt"] / ss["cp_amt"] < 8.0)
+    at.selectbox(key="cl_name").set_value("기업 C").run()   # 통화를 바꾸면 상대방이 비워진다
+    at.selectbox(key="dl_name").set_value("딜러 B").run()
+    res = calc(at)
+    ct = res["deal"].client_trade
+    check("BRL/USD ND 통화스왑 계산 (BRL 수취, USD 지급)", not at.exception and ct.nd and ct.currencies == {"BRL", "USD"}
+          and res["base"].net == res["base"].net)
+    at.radio(key="product").set_value("FXFWD").run()
+    at.selectbox(key="cl_name").set_value("기업 C").run()
+    at.selectbox(key="dl_name").set_value("딜러 B").run()
+    check("USDBRL 선도: 경고 없이 BRL·USD 다리", not any("KRW 또는 USD" in w.value for w in at.warning))
+    at.number_input(key="fee_fx").set_value(0.01).run()
+    check("USDBRL NDF 라인피 단위 = 헤알/달러", any(w.label == "라인피 (헤알/달러)" for w in at.number_input))
+    res = calc(at)
+    check("USDBRL NDF 계산, 화면 단위 헤알/달러", not at.exception and res["fx_units"][1] == "헤알/달러"
+          and res["deal"].client_trade.nd)
+
+
 def test_product_roundtrip():
     print("상품 CCS -> IRS -> CCS 두 다리 입력 유지 (L-012)")
     at = new_app()
@@ -592,6 +625,7 @@ if __name__ == "__main__":
     test_validate_params()
     test_ccf_reference()
     test_product_roundtrip()
+    test_brl_nd()
     test_interbank_break()
     test_leg_booking()
     test_irs_booking()

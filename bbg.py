@@ -71,8 +71,13 @@ def bdh(ticker: str, field: str, start: str, end: str) -> list[tuple]:
     return rows
 
 
-def bdh_many(tickers: list[str], field: str, start: str, end: str) -> dict[str, list[tuple]]:
-    """{ticker: [(date, value), ...]}. 여러 티커를 요청 하나로 받는다. start/end는 'YYYYMMDD'."""
+# 주간 조회: endDate 요일(금요일로 줄 것)부터 1주씩, 휴일이면 직전 값. market.weekly_last(일별 -> 금요일 마지막 값)와 같은 값
+WEEKLY = {"periodicitySelection": "WEEKLY", "periodicityAdjustment": "ACTUAL",
+          "nonTradingDayFillOption": "ALL_CALENDAR_DAYS", "nonTradingDayFillMethod": "PREVIOUS_VALUE"}
+
+
+def bdh_many(tickers: list[str], field: str, start: str, end: str, opts: dict | None = None) -> dict[str, list[tuple]]:
+    """{ticker: [(date, value), ...]}. 여러 티커를 요청 하나로 받는다. start/end는 'YYYYMMDD'. opts: 요청 옵션 (예: WEEKLY)."""
     out = {t: [] for t in tickers}
     with _refdata() as (session, svc):
         req = svc.createRequest("HistoricalDataRequest")
@@ -81,6 +86,8 @@ def bdh_many(tickers: list[str], field: str, start: str, end: str) -> dict[str, 
         req.append("fields", field)
         req.set("startDate", start)
         req.set("endDate", end)
+        for k, v in (opts or {}).items():
+            req.set(k, v)
         session.sendRequest(req)
         for msg in _responses(session):
             sd = msg.getElement("securityData")

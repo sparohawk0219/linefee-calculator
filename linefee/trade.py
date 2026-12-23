@@ -21,15 +21,19 @@ BA_CVA_RW = {
 }
 
 
+NON_DELIVERABLE = {"BRL"}     # 인도 불가 통화: 이 통화 다리가 있는 거래는 ND(차액결제)만 된다 (M42)
+ND_SETTLE = "USD"             # ND 결제통화 (일괄 USD, M42)
+
+
 @dataclass
 class Leg:
-    ccy: str                     # KRW, USD, JPY
+    ccy: str                     # KRW, USD, JPY, BRL
     notional: float              # 해당 통화 금액 (예: 100억엔 = 1e10)
     direction: str               # "receive" | "pay" (은행 기준)
     kind: str = "fixed"          # "fixed" | "float" | "zero" (제로: 기간마다 (1 + 금리 x 일수 비율)로 복리, 만기에 명목 x (누적 - 1) 한 번)
     rate: float = 0.0            # fixed·zero: 연 금리, float: 가산 스프레드 (소수)
     freq: int = 1                # 연 지급 횟수 (지급일은 MarketData.schedule: 실제 영업일·결제일 기준)
-    day_count: str = "ACT/365"   # 이자 일수 계산: "ACT/365"(ACT/365F) | "ACT/360"
+    day_count: str = "ACT/365"   # 이자 일수 계산: "ACT/365"(ACT/365F) | "ACT/360" | "BUS/252"(브라질 영업일/252, 지수 복리, M41)
     final_exchange: bool = True  # 만기 원금 교환. 거래일 원금 교환은 현물 결제로 보고 제외
     discount: str = "csa"        # 할인 커브 (MarketData.disc_for): "csa" USD 현금 담보, "krw" KRW 현금 담보(CD 커브),
                                  # "local" 자국 통화 담보. 담보 상대방 거래는 build_deal이 상대방 CSA 통화로 정한다 (M24)
@@ -42,19 +46,49 @@ class Leg:
         return replace(self, direction="pay" if self.direction == "receive" else "receive")
 
 
+def exponential(leg: Leg) -> bool:
+    """BUS/252 다리는 브라질 관행대로 지수 복리: 기간 이자 = 명목 x ((1 + 금리)^(영업일/252) - 1) (M41)."""
+    return leg.day_count == "BUS/252"
+
+
+def period_growth(leg: Leg, accr: np.ndarray) -> np.ndarray:
+    """기간별 (1 + 기간 이자율). 단리 1 + 금리 x 일수 비율, BUS/252는 (1 + 금리)^일수 비율."""
+    accr = np.asarray(accr, dtype=float)
+    return (1 + leg.rate) ** accr if exponential(leg) else 1 + leg.rate * accr
+
+
 def fixed_amounts(leg: Leg, accr: np.ndarray) -> np.ndarray:
-    """고정·제로 다리의 기간별 지급액 (원금 제외). 제로는 마지막 지급일에만 명목 x (prod(1 + 금리 x 일수 비율) - 1)."""
+    """고정·제로 다리의 기간별 지급액 (원금 제외). 제로는 마지막 지급일에만 명목 x (prod(기간 증가율) - 1)."""
     accr = np.asarray(accr, dtype=float)
     if leg.kind == "zero":
         out = np.zeros_like(accr)
-        out[-1] = leg.notional * (np.prod(1 + leg.rate * accr) - 1)
+        out[-1] = leg.notional * (np.prod(period_growth(leg, accr)) - 1)
         return out
+    if exponential(leg):
+        return leg.notional * ((1 + leg.rate) ** accr - 1)
     return leg.notional * leg.rate * accr
 
 
+def rate_derivative(leg: Leg, accr: np.ndarray) -> np.ndarray:
+    """기간별 지급액의 금리 미분 d(지급액)/d(금리) (원금 제외). 단리 고정은 명목 x 일수 비율."""
+    accr = np.asarray(accr, dtype=float)
+    if leg.kind == "zero":
+        out = np.zeros_like(accr)
+        g = period_growth(leg, accr)
+        if exponential(leg):
+            a = accr.sum()
+            out[-1] = leg.notional * a * (1 + leg.rate) ** (a - 1)
+        else:
+            out[-1] = leg.notional * np.prod(g) * np.sum(accr / g)
+        return out
+    if exponential(leg):
+        return leg.notional * accr * (1 + leg.rate) ** (accr - 1)
+    return leg.notional * accr
+
+
 def zero_accrual(leg: Leg, accr: np.ndarray, k: int) -> float:
-    """제로 다리의 k번째 지급일(0부터)까지 누적 계수 prod_{i<=k}(1 + 금리 x 일수 비율)."""
-    return float(np.prod(1 + leg.rate * np.asarray(accr[: k + 1], dtype=float)))
+    """제로 다리의 k번째 지급일(0부터)까지 누적 계수 prod_{i<=k}(기간 증가율)."""
+    return float(np.prod(period_growth(leg, np.asarray(accr[: k + 1], dtype=float))))
 
 
 @dataclass
@@ -107,6 +141,13 @@ class Trade:
     product: str = "CCS"         # "CCS" | "FXFWD" | "IRS" (원화 IRS·달러 OIS, 같은 통화 두 다리)
     call: CallSpec | None = None # 콜러블 (IRS만, M31)
     form: str = "swap"           # "swap" | "deposit" (예금형 고객 거래: 은행 지급 다리 하나, 만기 원금 포함. 거래일에 원금을 받는다)
+    nd: bool = False             # ND(차액결제, M42): USD가 아닌 다리의 현금흐름을 고정일 환율로 USD로 바꿔 결제일에 USD로 주고받는다
+
+    def __post_init__(self):
+        if self.nd and self.product not in ("CCS", "FXFWD"):
+            raise ValueError("ND(차액결제)는 통화스왑·FX 선도만 가능")
+        if not self.nd and any(l.ccy in NON_DELIVERABLE for l in self.legs):
+            raise ValueError(f"{'·'.join(sorted(NON_DELIVERABLE & self.currencies))}는 인도 불가 통화라 ND(차액결제)로만 거래한다")
 
     def mirrored(self) -> "Trade":
         return replace(self, legs=[leg.flipped() for leg in self.legs], call=self.call.flipped() if self.call else None)
@@ -126,14 +167,12 @@ class Trade:
 
         통화스왑: side 다리의 금리(변동이면 스프레드)를 바꾼다. delta는 연 소수 (10bp = 0.001)
                   side="receive"면 올리고, "pay"면 내린다.
-        FX 선도: KRW 다리 금액을 delta(원/외화 1단위) x 외화 명목만큼 바꾼다 (선도환율 마진).
-                 KRW를 받으면 늘리고, 내면 줄인다. side는 쓰지 않는다.
+        FX 선도: 가격 통화 다리(price_leg: KRW, 없으면 USD가 아닌 다리) 금액을 delta(가격 통화/기준 통화 1단위)
+                 x 기준 통화 명목만큼 바꾼다 (선도환율 마진). 그 다리를 받으면 늘리고, 내면 줄인다. side는 쓰지 않는다.
         """
         if self.product == "FXFWD":
-            k = next((i for i, l in enumerate(self.legs) if l.ccy == "KRW"), None)
-            if k is None:
-                raise ValueError("FX 선도 마진은 KRW 다리가 있는 거래만 지원")
-            fx_leg = next(l for l in self.legs if l.ccy != "KRW")
+            k = price_leg(self)
+            fx_leg = self.legs[1 - k]
             legs = list(self.legs)
             sgn = 1.0 if legs[k].direction == "receive" else -1.0
             legs[k] = replace(legs[k], notional=legs[k].notional + sgn * delta * fx_leg.notional)
@@ -145,6 +184,21 @@ class Trade:
     @property
     def currencies(self) -> set:
         return {l.ccy for l in self.legs}
+
+    @property
+    def calendar_ccys(self) -> tuple:
+        """일정·시뮬레이션 통화. ND는 결제통화(USD)를 더한다 (결제일은 USD 영업일, USD 금리·환율 요인 필요)."""
+        return tuple(sorted(self.currencies | ({ND_SETTLE} if self.nd else set())))
+
+
+def price_leg(trade: "Trade") -> int:
+    """FX 선도의 가격 통화 다리 위치 (선도환율 = 가격 통화 / 기준 통화). KRW 다리, 없으면 USD가 아닌 다리 (USDBRL: BRL)."""
+    ccys = [l.ccy for l in trade.legs]
+    if "KRW" in ccys:
+        return ccys.index("KRW")
+    if "USD" in ccys:
+        return 1 - ccys.index("USD")
+    return trade.leg("pay")
 
 
 # 적격 CCP에 대한 청산회원 거래익스포져의 SA-CCR 최소 리스크 담보기간 (영업일). 별표3 296.사: 장외파생상품은 10영업일
