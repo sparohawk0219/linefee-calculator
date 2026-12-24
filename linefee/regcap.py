@@ -179,9 +179,10 @@ def ir_risk_weights(ccy: str, prm: dict, version: str) -> np.ndarray:
 
 
 def _flows_for_simm(leg, trade: Trade, t: float, m: MarketData) -> tuple[np.ndarray, np.ndarray]:
-    """t 이후 (남은 기간, 금액) — 원금 교환 제외 (통화스왑 원금·FX 선도는 IM 대상 아님).
+    """t 이후 (남은 기간, 금액). 인도 거래는 원금 교환 제외 (실물 인수도 통화스왑 원금·FX 선도는 IM 대상 아님).
+    ND 거래는 원금(만기 원금 교환이 있을 때)을 넣는다: IM 면제는 실물 인수도만이고 차액결제는 대상이다 (BCBS-IOSCO, M42).
 
-    변동 다리는 다음 지급일에 (명목 + 확정 쿠폰), 만기에 -명목, 스프레드는 각 지급일로 바꿔 놓는다.
+    변동 다리는 다음 지급일에 (명목 + 확정 쿠폰), 만기에 -명목(ND 원금이면 0), 스프레드는 각 지급일로 바꿔 놓는다.
     """
     sc = m.schedule(trade, leg)
     pay, start, accr_all = sc.pay, sc.start, sc.accr
@@ -190,8 +191,12 @@ def _flows_for_simm(leg, trade: Trade, t: float, m: MarketData) -> tuple[np.ndar
         return np.array([]), np.array([])
     p_i, s_i, accr = pay[live], start[live], accr_all[live]
     tau = p_i - t
+    principal = trade.nd and leg.final_exchange
     if leg.kind != "float":
-        return tau, fixed_amounts(leg, accr_all)[live]
+        amt = fixed_amounts(leg, accr_all)[live].astype(float)
+        if principal:
+            amt[-1] += leg.notional
+        return tau, amt
     proj = m.proj[leg.ccy]
     amt = leg.notional * leg.rate * accr
     first_fix = proj.df(s_i[0]) / proj.df(p_i[0]) - 1 if s_i[0] <= t + 1e-9 else 0.0
@@ -201,7 +206,8 @@ def _flows_for_simm(leg, trade: Trade, t: float, m: MarketData) -> tuple[np.ndar
     else:                           # 아직 시작 전: 시작일에 명목
         tau = np.concatenate([[s_i[0] - t], tau])
         amt = np.concatenate([[leg.notional], amt])
-    amt[-1] -= leg.notional
+    if not principal:
+        amt[-1] -= leg.notional
     return tau, amt
 
 
@@ -264,7 +270,7 @@ def simm_im(trade: Trade, t: float, m: MarketData, version: str, vega_vr: np.nda
     opt_delta: 콜러블 옵션 delta (vertex별, 원화, 거래 통화). 기초 현금흐름 delta에 더한다 (M35: 민감도는 옵션 포함 가치).
     fx_value: 콜러블 가치 V(t) (원화). 주면 FX 민감도를 기초 현금흐름 PV 대신 이 값의 1%로 잡는다 (M35, 엔진 가치 기준).
     콜러블은 단일 통화 거래다."""
-    if trade.product == "FXFWD":
+    if trade.product == "FXFWD" and not trade.nd:   # 실물 인수도 선도는 IM 대상 아님, NDF는 대상 (M42)
         return 0.0
     prm = PARAMS[version]
     k_b, s_b, fx_pv = {}, {}, {}

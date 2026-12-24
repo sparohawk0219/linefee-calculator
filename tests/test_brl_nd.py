@@ -148,10 +148,39 @@ def capital(m):
     for name, t in (("BRL/USD ND CCS 5년", brl_ccs(m)), ("USDBRL NDF 1년", brl_ndf(m))):
         r = run(build_deal(par_client(t, m), CORP, DEALER, fee=10.0 if t.product == "CCS" else 0.05), m, p)
         c.ok(f"{name}: 전체 계산 결과가 유한", np.isfinite(r.net) and np.isfinite(r.total_cost), f"순마진 {r.net / 1e8:+.3f}억")
-    nd5 = run(build_deal(par_client(usdkrw_ccs(m, True), m), CORP, DEALER, fee=10.0), m, p)
-    dl5 = run(build_deal(par_client(usdkrw_ccs(m, False), m), CORP, DEALER, fee=10.0), m, p)
-    c.ok("USD/KRW 5년: ND와 인도 순마진 차이 < 1%", abs(nd5.net - dl5.net) < 0.01 * abs(dl5.net),
+    vm_only = Counterparty("딜러 VM", 0.5, 0.05, csa=CSA(vm=True))   # IM 차이(I절)를 빼고 고정일 효과만 본다
+    nd5 = run(build_deal(par_client(usdkrw_ccs(m, True), m), CORP, vm_only, fee=10.0), m, p)
+    dl5 = run(build_deal(par_client(usdkrw_ccs(m, False), m), CORP, vm_only, fee=10.0), m, p)
+    c.ok("USD/KRW 5년 (VM만 딜러): ND와 인도 순마진 차이 < 1%", abs(nd5.net - dl5.net) < 0.01 * abs(dl5.net),
          f"ND {nd5.net / 1e8:+.4f}억, 인도 {dl5.net / 1e8:+.4f}억")
+
+def initial_margin(m):
+    print("I ND 거래 IM (M42: 차액결제는 IM 대상, 면제는 실물 인수도만)")
+    v = "2.8+2512"
+    rw_fx = PARAMS[v]["rw_fx"] * 0.01
+    dl, ndc = usdkrw_ccs(m, False), usdkrw_ccs(m, True)
+    im_dl, im_nd = simm_im(dl, 0.0, m, v), simm_im(ndc, 0.0, m, v)
+    krw = dl.legs[0].notional
+    nofx = replace(ndc, legs=[replace(l, final_exchange=False) for l in ndc.legs])
+    im_nofx = simm_im(nofx, 0.0, m, v)
+    c.ok("USD/KRW CCS: 인도 IM = 만기 원금 교환 없는 ND IM (인도는 원금 제외)", abs(im_dl - im_nofx) < 1e-6 * im_dl,
+         f"{im_dl / 1e8:.2f}억 / {im_nofx / 1e8:.2f}억")
+    c.ok("USD/KRW CCS: ND는 원금 포함 (IM >= FX 위험가중치 x 원금 x 0.9)", im_nd >= 0.9 * rw_fx * krw, f"{im_nd / 1e8:.2f}억")
+    fwd = Trade([Leg("KRW", 1e8 * m.spot_quote["USD"], "receive"), Leg("USD", 1e8, "pay")], 1.0, "FXFWD")
+    c.ok("인도 FX 선도 IM 0", simm_im(fwd, 0.0, m, v) == 0.0)
+    ndf = brl_ndf(m)
+    im_ndf = simm_im(ndf, 0.0, m, v)
+    brl = ndf.legs[1].notional * float(m.fwd_fx("BRL", 0.0))
+    c.ok("USDBRL NDF: IM >= FX 위험가중치 x BRL 원화 명목 x 0.9", im_ndf >= 0.9 * rw_fx * brl, f"{im_ndf / 1e8:.2f}억")
+    p = BankParams(n_paths=2000)
+    dealer = Counterparty("딜러", 0.5, 0.05, pd=0.005, csa=CSA(vm=True, im=True))
+    el = {}
+    for name, t in (("인도", dl), ("ND", ndc)):
+        r = run(build_deal(par_client(t, m), CORP, dealer, fee=10.0), m, p)
+        el[name] = r.costs["E/L (딜러)"]
+    c.ok("VM+IM 딜러 MPOR E/L: ND(원금 IM) < 인도의 1/5", el["ND"] < el["인도"] / 5,
+         f"ND {el['ND'] / 1e8:.4f}억, 인도 {el['인도'] / 1e8:.4f}억")
+
 
 
 if __name__ == "__main__":
@@ -167,4 +196,5 @@ if __name__ == "__main__":
     nd(mk)
     pricing(mk)
     capital(mk)
+    initial_margin(mk)
     c.finish()
