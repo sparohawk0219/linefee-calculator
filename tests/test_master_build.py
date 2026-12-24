@@ -26,6 +26,8 @@ customers = [
     cust("3", "부동산 기업 I", "BBB-", biz="부동산 임대업"), cust("4", "부도 기업 J", "D", biz="건설업"),
     cust("5", "시험 레코드", "AA"), cust("6", "구 기업 사용X", "AA"), cust("7", "등급 없는 기업", ""),
     cust("8", "공공기관 A", "AA", "비외감"), cust("9", "공공기관 E", "AA3", "비외감"),
+    cust("10", "유동화 SPC K", "A-2", "비외감", biz="그 외 기타 금융 지원 서비스업", sales="941"),
+    cust("11", "선박 제3차 L", "A+2", "비외감", biz="기타 금융업"),
 ]
 rules = json.loads(Path("tests/master_rules.example.json").read_text(encoding="utf-8"))
 rows, skipped, _ = mb.build(PD, dealers, fi, customers, rules)
@@ -57,6 +59,12 @@ c.ok("ext_rw: 35조 BBB 50, 37조 A 50, 낮은 등급 150", mb.ext_rw("BBB-", "3
      and mb.ext_rw("CCC", "35") == 150)
 print("VM 담보 종류 (M37): fi_csa 3원소·2원소, COLS_OUT = MASTER_COLS")
 from ui.store import MASTER_COLS  # noqa: E402
+k = by["유동화 SPC K"]
+c.ok("SPC (M43): 자본은 무등급 (RW 37.가 100%, 고정, BA-CVA 무등급), E/L PD는 내부등급",
+     k["credit_rw_pct"] == mb.SPC_RW == 100.0 and k["rw_method"] == "고정" and k["grade"] == "투기등급·무등급"
+     and k["pd_pct"] == 0.3 and k["sales_eok"] == "")
+c.ok("SPC 목록 밖은 일반 기업 IRB 그대로", by["선박 제3차 L"]["rw_method"] == "IRB" and by["선박 제3차 L"]["grade"] == "투자등급")
+c.ok("SPC 후보: 이름이 SPC처럼 보이는데 목록에 없는 고객", mb.spc_candidates(customers, rules) == ["선박 제3차 L"])
 c.ok("COLS_OUT == MASTER_COLS", mb.COLS_OUT == MASTER_COLS)
 c.ok("모든 행에 vm_collateral 칸, 2원소 fi_csa·딜러·그 밖의 행은 빈 칸", all("vm_collateral" in r for r in rows)
      and all(r["vm_collateral"] == "" for r in rows))

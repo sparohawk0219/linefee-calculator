@@ -8,5 +8,6 @@
  "public_fin": ["공공기관 A"],
  "public_name_hint": {},
  "exclude": {"시험 레코드": "시험 레코드"},
- "extra_rows": []
+ "extra_rows": [],
+ "spc": ["유동화 SPC K"]
 }

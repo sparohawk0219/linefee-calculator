@@ -14,6 +14,9 @@
   alias: {고객 파일 표기: 딜러 행 이름}  같은 법인 묶음 (L-045)
   public: {이름: [구분, RW%, 확인 여부, 근거]}, public_fin: [이름], public_name_hint: {이름: 고객 파일 검색어}
   exclude: {이름: 사유}, extra_rows: [행 dict]
+  spc: [고객 파일 이름]  특수목적회사(선박투자회사·사모투자전문회사·투자목적회사·유동화회사 등, M43). 자본 계산은 무등급:
+       신용 RW 별표3 37.가 무등급 100%(표준방법), BA-CVA 무등급. E/L PD는 내부등급 그대로.
+       목록에 없는데 이름이 SPC처럼 보이는 고객은 생성 때 후보로 출력한다 (spc_candidates)
 """
 import argparse
 import collections
@@ -82,6 +85,16 @@ def dealer_csa(d: dict) -> str:
     return c if c in ("VM", "VM+IM") else "없음"
 
 
+SPC_RW = 100.0   # 별표3 37.가 무등급 기업 익스포져 (M43)
+SPC_HINT = re.compile(r"유동화|선박투자|사모투자|투자목적|제\d+차|제[일이삼사오육칠팔구십]+차|\d+호")
+
+
+def spc_candidates(customers: list, rules: dict) -> list:
+    """이름이 SPC처럼 보이는데(SPC_HINT) 규칙 파일 spc 목록에 없는 고객 이름."""
+    spc = set(rules.get("spc", []))
+    return [c["name"] for c in customers if SPC_HINT.search(c["name"]) and c["name"] not in spc]
+
+
 def build(pd: dict, dealers: list, fi: dict, customers: list, rules: dict):
     """규칙으로 마스터 행 목록을 만든다. 반환: (행 목록, 제외 목록, 공공기관 내부등급)."""
     fi_csa = {k: tuple(v) for k, v in rules.get("fi_csa", {}).items()}
@@ -90,6 +103,7 @@ def build(pd: dict, dealers: list, fi: dict, customers: list, rules: dict):
     public_fin = set(rules.get("public_fin", []))
     hints = rules.get("public_name_hint", {})
     exclude = rules.get("exclude", {})
+    spc = set(rules.get("spc", []))
     rows = []
 
     def add(**r):
@@ -151,6 +165,10 @@ def build(pd: dict, dealers: list, fi: dict, customers: list, rules: dict):
             skipped.append((nm, f"PD 없음 {g}/{col}"))
             continue
         sales = float(c["sales amount"] or 0) / 100      # 백만원 -> 억원
+        if nm in spc:   # M43: 자본 계산은 무등급 (신용 RW 37.가 무등급 100%, BA-CVA 무등급), E/L PD는 내부등급
+            add(name=name + tag, grade="투기등급·무등급", pd_pct=round(p * 100, 4), csa="없음", dealer_line="N",
+                credit_rw_pct=SPC_RW, ba_cva_sector=FIN if "선박투자회사" in nm else sector(c["business type"]))
+            continue
         add(name=name + tag, grade="투자등급" if brr in IG else "투기등급·무등급", pd_pct=round(p * 100, 4), csa="없음",
             dealer_line="N", credit_rw_pct=0, ba_cva_sector=FIN if "선박투자회사" in nm else sector(c["business type"]),
             rw_method="IRB", sales_eok=round(sales, 2) if sales > 0 else "")
@@ -212,6 +230,11 @@ def main():
     print(len(rows), "행 ->", out, dict(collections.Counter((r["dealer_line"], r["rw_method"]) for r in rows)))
     print("태그", dict(collections.Counter(re.findall(r"\[(.*?)\]", r["name"])[0] for r in rows if "[" in r["name"])))
     print("제외", len(skipped), "건")
+    rules = json.loads(Path(a.rules).read_text(encoding="utf-8"))
+    base = Path(a.root) if a.root else Path.cwd()
+    cand = spc_candidates(read_csv(base / rules["inputs"]["customers"], "utf-8-sig"), rules)
+    if cand:
+        print("SPC 후보 (규칙 파일 spc 목록에 없음, 확인 필요):", ", ".join(cand))
 
 
 if __name__ == "__main__":
